@@ -1,6 +1,31 @@
-# Set the default behavior, in case people don't have core.autocrlf set.
-* text eol=crlf
+# Force CRLF line endings for all text files on every platform, regardless of
+# each contributor's core.autocrlf setting. `text=auto` lets Git detect binary
+# files by content and leave them untouched, so an unlisted binary can't be
+# corrupted by line-ending conversion.
+* text=auto eol=crlf
 
-# Override for PNG files: treat as binary and disable line ending conversion
-*.png binary
-*.png -text
+# Shell scripts must keep LF line endings so POSIX shells can execute them.
+*.sh text eol=lf
+
+# v1 is a frozen snapshot. ManagedConfigCatalogTests generates v2. Keep both byte-identical across platforms.
+deploy/managed-config-catalog.json text eol=lf
+deploy/managed-config-catalog.v2.json text eol=lf
+
+# Binary files: never apply text/line-ending conversion (it would corrupt them).
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.gif  binary
+*.ico  binary
+*.bmp  binary
+*.dds  binary
+*.dll  binary
+*.exe  binary
+*.pdb  binary
+*.zip  binary
+*.7z   binary
+*.tpac binary
+*.ttf  binary
+*.otf  binary
+*.wav  binary
+*.ogg  binary

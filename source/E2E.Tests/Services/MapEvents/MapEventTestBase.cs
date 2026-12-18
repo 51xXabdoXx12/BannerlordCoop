@@ -1,24 +1,42 @@
+﻿using Common.Messaging;
 using Common.Network;
 using Common.Util;
 using E2E.Tests.Environment;
 using E2E.Tests.Environment.Instance;
 using E2E.Tests.Util;
+using GameInterface.Services.MapEventParties;
+using GameInterface.Services.MapEvents.Handlers;
+using GameInterface.Services.MapEvents.Messages.Start;
+using GameInterface.Services.Party.Data;
+using GameInterface.Services.Party.Messages;
 using GameInterface.Services.PlayerCaptivityService.Messages;
 using GameInterface.Services.Players;
 using GameInterface.Services.Players.Data;
+using GameInterface.Services.TroopRosters.Data;
+using GameInterface.Services.TroopRosters.Interfaces;
+using GameInterface.Tests.Utils;
 using HarmonyLib;
+using LiteNetLib;
+using Helpers;
 using Moq;
 using SandBox.GauntletUI.Map;
 using System.Reflection;
 using TaleWorlds.CampaignSystem;
 using TaleWorlds.CampaignSystem.Actions;
+using TaleWorlds.CampaignSystem.CampaignBehaviors;
 using TaleWorlds.CampaignSystem.Encounters;
 using TaleWorlds.CampaignSystem.GameComponents;
+using TaleWorlds.CampaignSystem.GameMenus;
+using TaleWorlds.CampaignSystem.GameState;
 using TaleWorlds.CampaignSystem.MapEvents;
+using TaleWorlds.CampaignSystem.Naval;
 using TaleWorlds.CampaignSystem.Party;
 using TaleWorlds.CampaignSystem.Roster;
+using TaleWorlds.CampaignSystem.Settlements;
+using TaleWorlds.CampaignSystem.Siege;
 using TaleWorlds.Core;
-using TaleWorlds.Library;
+using TaleWorlds.Localization;
+using TaleWorlds.MountAndBlade;
 using Xunit.Abstractions;
 
 namespace E2E.Tests.Services.MapEvents;
@@ -39,9 +57,9 @@ public abstract class MapEventTestBase : IDisposable
     /// </summary>
     protected IReadOnlyList<MethodBase> MapEventDisabledMethods { get; }
 
-    protected MapEventTestBase(ITestOutputHelper output)
+    protected MapEventTestBase(ITestOutputHelper output, Action<Autofac.ContainerBuilder>? configureDependencies = null)
     {
-        TestEnvironment = new E2ETestEnvironment(output);
+        TestEnvironment = new E2ETestEnvironment(output, configureDependencies: configureDependencies);
 
         MapEventDisabledMethods = new List<MethodBase>
         {
@@ -53,13 +71,38 @@ public abstract class MapEventTestBase : IDisposable
         };
     }
 
+    /// <summary>The map event methods plus the campaign tick, which a hand-driven map frame can't run in the harness.</summary>
+    protected IReadOnlyList<MethodBase> MapTickDisabledMethods => MapEventDisabledMethods.Concat(new[]
+    {
+        AccessTools.Method(typeof(Campaign), nameof(Campaign.RealTick)),
+        AccessTools.Method(typeof(Campaign), nameof(Campaign.Tick)),
+    }).ToList();
+
+    /// <summary>The map event methods plus the battle-result steps that need a live campaign world, so a decided battle can finalize.</summary>
+    protected IReadOnlyList<MethodBase> BattleResultDisabledMethods => MapEventDisabledMethods
+        .Append(AccessTools.Method(typeof(DefaultBattleRewardModel), nameof(DefaultBattleRewardModel.GetCaptureMemberChancesForWinnerParties)))
+        .Append(AccessTools.Method(typeof(MapEvent), "LootDefeatedPartyCasualties"))
+        .Append(AccessTools.Method(typeof(MapEvent), "LootDefeatedPartyItems"))
+        .Append(AccessTools.Method(typeof(MapEvent), "LootDefeatedPartyPrisoners"))
+        .Append(AccessTools.Method(typeof(MapEvent), "LootDefeatedPartyShips"))
+        .Append(AccessTools.Method(typeof(MapEvent), "CalculateMapEventResults"))
+        .Append(AccessTools.Method(typeof(MapEvent), "CommitCalculatedMapEventResults"))
+        .Append(AccessTools.Method(typeof(MapEvent), "MovePartyToSuitablePositionOnMapEventFinalize"))
+        .ToList();
+
+    protected IReadOnlyList<MethodBase> WithoutNetworkDelivery() => MapEventDisabledMethods
+        .Append(AccessTools.Method(typeof(TestNetworkRouter), nameof(TestNetworkRouter.SendReliablePayload),
+            new[] { typeof(NetPeer), typeof(NetPeer), typeof(byte[]) }))
+        .ToList();
+
     public void Dispose() => TestEnvironment.Dispose();
 
     /// <summary>
     /// Creates and registers a <see cref="MapEvent"/> on the server with two <see cref="MobileParty"/>
     /// participants, returning the IDs of the map event, attacker party, and defender party.
+    /// <paramref name="attackerId"/> makes an existing registered party the attacker instead of a new one.
     /// </summary>
-    protected MapEventContext CreateServerMapEvent()
+    protected MapEventContext CreateServerMapEvent(bool commit = true, string? attackerId = null)
     {
         string? mapEventId = null;
         string? attackerPartyId = null;
@@ -68,7 +111,9 @@ public abstract class MapEventTestBase : IDisposable
         Server.Call(() =>
         {
             var mapEvent = GameObjectCreator.CreateInitializedObject<MapEvent>();
-            var attackerParty = GameObjectCreator.CreateInitializedObject<MobileParty>();
+            var attackerParty = attackerId == null
+                ? GameObjectCreator.CreateInitializedObject<MobileParty>()
+                : Server.GetRegisteredObject<MobileParty>(attackerId);
             var defenderParty = GameObjectCreator.CreateInitializedObject<MobileParty>();
 
             // The visual must exist before Initialize is called; skip its constructor so
@@ -78,7 +123,14 @@ public abstract class MapEventTestBase : IDisposable
             // Construction has already replicated the MapEvent to the clients, where the real
             // MapEventRegistry.OnClientCreated runs and allocates their _sides array. The synchronous
             // MapEventSideAssigned replication produced by Initialize therefore lands on a non-null array.
-            mapEvent.Initialize(attackerParty.Party, defenderParty.Party);
+            mapEvent.Initialize(
+                attackerParty.Party,
+                defenderParty.Party,
+                new FieldBattleEventComponent(mapEvent));
+            mapEvent.MapEventVisual = null;
+
+            if (commit && !Campaign.Current.MapEventManager.MapEvents.Contains(mapEvent))
+                Campaign.Current.MapEventManager.OnMapEventCreated(mapEvent);
 
             Assert.True(Server.ObjectManager.TryGetId(mapEvent, out mapEventId));
             Assert.True(Server.ObjectManager.TryGetId(attackerParty, out attackerPartyId));
@@ -89,11 +141,37 @@ public abstract class MapEventTestBase : IDisposable
         Assert.NotNull(attackerPartyId);
         Assert.NotNull(defenderPartyId);
 
+        // CreateServerMapEvent models a land field battle, so give every replica a valid land position.
+        foreach (var instance in Clients.Append(Server))
+        {
+            instance.Call(() =>
+            {
+                Assert.True(instance.ObjectManager.TryGetObject<MapEvent>(mapEventId, out var mapEvent));
+                mapEvent.Position = new CampaignVec2(default, isOnLand: true);
+            });
+        }
+
         return new MapEventContext(
             mapEventId,
             attackerPartyId,
             defenderPartyId
         );
+    }
+
+    /// <summary>
+    /// Creates a <see cref="CreateServerMapEvent"/> battle fought over a settlement with the given siege battle type.
+    /// </summary>
+    protected MapEventContext CreateSiegeMapEvent(MapEvent.BattleTypes battleType)
+    {
+        var battle = CreateServerMapEvent();
+        var settlementId = TestEnvironment.CreateRegisteredObject<Settlement>();
+        // Native siege reinforcement recalculates settlement advantage.
+        Server.Call(() => Server.GetRegisteredObject<MapEvent>(battle.MapEventId).SetMapEventSettlement(
+            Server.GetRegisteredObject<Settlement>(settlementId)));
+        // Keep native scene setup outside the tests; exercise the replicated siege battle graph.
+        foreach (var instance in Clients.Append(Server))
+            instance.Call(() => instance.GetRegisteredObject<MapEvent>(battle.MapEventId).SetBattleType(battleType));
+        return battle;
     }
 
     /// <summary>
@@ -106,12 +184,11 @@ public abstract class MapEventTestBase : IDisposable
         {
             Assert.True(Server.ObjectManager.TryGetObject<MapEvent>(mapEventId, out var mapEvent));
 
-            // Finish through FinishBattle (not FinalizeEvent): FinishBattle is the method the AutoRegistry
-            // watches as the MapEvent destroy hook (MapEventRegistry.DestroyMethods), and it performs the same
-            // finalization work internally (FinishBattle -> FinalizeEventAux). It must NOT run inside an
-            // AllowedThread: LifetimePatches.DestroyPostfix only broadcasts the removal to clients when the
-            // call is *not* an allowed/original-policy call, so wrapping it would silently skip the sync.
-            mapEvent.FinishBattle();
+            // Finalize the way the live server does through FinalizeEvent, the public path battles take on
+            // the host. FinalizeEvent funnels into the patched FinalizeEventAux, which broadcasts removal
+            // after vanilla teardown completes. It must not run inside an AllowedThread because that makes
+            // the patches stand down and skips the sync.
+            mapEvent.FinalizeEvent();
         }, MapEventDisabledMethods);
     }
 
@@ -128,6 +205,39 @@ public abstract class MapEventTestBase : IDisposable
     /// </summary>
     protected static GauntletMapEventVisual MockMapEventVisual()
         => ObjectHelper.SkipConstructor<GauntletMapEventVisual>();
+
+    // Stub camp joins and side initialization so fixtures can create sieges without town positions or a siege model.
+    protected static IReadOnlyList<MethodBase> SiegeCreationDisabledMethods => new[]
+    {
+        AccessTools.Method(typeof(MobileParty), nameof(MobileParty.OnPartyJoinedSiegeInternal)),
+        AccessTools.Method(typeof(BesiegerCamp), nameof(BesiegerCamp.InitializeSiegeEventSide)),
+        AccessTools.Method(typeof(Settlement), nameof(Settlement.InitializeSiegeEventSide)),
+    };
+
+    /// <summary>
+    /// Creates a registered siege graph. Callers must disable <see cref="SiegeCreationDisabledMethods"/>.
+    /// </summary>
+    protected static void CreateReplicableSiegeEvent(Settlement settlement, MobileParty besieger)
+    {
+        var siegeEvent = new SiegeEvent(settlement, besieger);
+        siegeEvent.BesiegerCamp.SiegeEngines = new SiegeEvent.SiegeEnginesContainer(
+            BattleSideEnum.Attacker, null);
+        settlement.SiegeEngines = new SiegeEvent.SiegeEnginesContainer(
+            BattleSideEnum.Defender, null);
+        siegeEvent.BesiegerCamp._besiegerParties.Add(besieger);
+        siegeEvent.BesiegerCamp._leaderParty = besieger;
+        siegeEvent.BesiegerCamp._faction = besieger.MapFaction;
+    }
+
+    // The harness campaign has no encounter model, which distance checks and party searches read.
+    protected static void EnsureEncounterModel()
+    {
+        if (Campaign.Current.Models?.EncounterModel != null) return;
+
+        var models = Campaign.Current.Models?.GetGameModels().ToList() ?? new List<GameModel>();
+        models.Add(new DefaultEncounterModel());
+        Campaign.Current._gameModels = new GameModels(models);
+    }
 
     // ------------------------------------------------------------------
     // Parties joining map events
@@ -182,8 +292,7 @@ public abstract class MapEventTestBase : IDisposable
             // MapEventSide.AddPartyInternal internally. Calling AddPartyInternal directly skips that wiring,
             // leaving Side == None (-1) and throwing IndexOutOfRange in
             // RecalculateRenownAndInfluenceValuesOnPartyInvolved. It is NOT wrapped in AllowedThread: the
-            // collection-add must go through the patched MBList.Add so the server broadcasts the new party to
-            // the clients (MapEventSideCollectionPatches.ListAddOverride).
+            // MapEventSidePatches.AddIntercept broadcasts this collection add to clients.
             party.Party.MapEventSide = side;
 
             var joined = side.Parties.LastOrDefault(p => p?.Party == party.Party);
@@ -193,6 +302,69 @@ public abstract class MapEventTestBase : IDisposable
 
         Assert.NotNull(mapEventPartyId);
         return mapEventPartyId!;
+    }
+
+    /// <summary>
+    /// Creates a new <see cref="MobileParty"/> on the server and joins it to the given side of an existing
+    /// map event through the vanilla reinforcement entry point (see <see cref="JoinPartyToSide"/> for why
+    /// the <see cref="PartyBase.MapEventSide"/> setter is the correct join path). Returns the MOBILE
+    /// PARTY's id — usable with <see cref="SeedPartyTroopOnAll"/> — unlike <see cref="JoinPartyToSide"/>,
+    /// which returns the <see cref="MapEventParty"/> id.
+    /// </summary>
+    protected string JoinNewServerPartyToSide(string mapEventId, BattleSideEnum side)
+    {
+        string? partyId = null;
+        var disabledMethods = MapEventDisabledMethods
+            // Synthetic party visibility has no live campaign feat model.
+            .Append(AccessTools.Method(typeof(CultureObject), nameof(CultureObject.HasFeat)))
+            .ToList();
+
+        Server.Call(() =>
+        {
+            Assert.True(Server.ObjectManager.TryGetObject<MapEvent>(mapEventId, out var mapEvent));
+
+            var party = GameObjectCreator.CreateInitializedObject<MobileParty>();
+            party.Party.MapEventSide = mapEvent.GetMapEventSide(side);
+
+            Assert.True(Server.ObjectManager.TryGetId(party, out partyId));
+        }, disabledMethods);
+
+        Assert.NotNull(partyId);
+        return partyId!;
+    }
+
+    /// <summary>Creates a <see cref="MobileParty"/> on the server (replicated to every client) that is in no
+    /// battle yet; join it later with <see cref="JoinServerPartyToSide"/>.</summary>
+    protected string CreateServerParty()
+    {
+        string? partyId = null;
+
+        Server.Call(() =>
+        {
+            var party = GameObjectCreator.CreateInitializedObject<MobileParty>();
+            Assert.True(Server.ObjectManager.TryGetId(party, out partyId));
+        }, MapEventDisabledMethods);
+
+        Assert.NotNull(partyId);
+        return partyId!;
+    }
+
+    /// <summary>Joins an existing server party to a side of a map event through the same vanilla
+    /// <see cref="PartyBase.MapEventSide"/> setter as <see cref="JoinNewServerPartyToSide"/>, so the clients
+    /// receive the real battle party attach.</summary>
+    protected void JoinServerPartyToSide(string mapEventId, string partyId, BattleSideEnum side)
+    {
+        var disabledMethods = MapEventDisabledMethods
+            .Append(AccessTools.Method(typeof(CultureObject), nameof(CultureObject.HasFeat)))
+            .ToList();
+
+        Server.Call(() =>
+        {
+            Assert.True(Server.ObjectManager.TryGetObject<MapEvent>(mapEventId, out var mapEvent));
+            Assert.True(Server.ObjectManager.TryGetObject<MobileParty>(partyId, out var party));
+
+            party.Party.MapEventSide = mapEvent.GetMapEventSide(side);
+        }, disabledMethods);
     }
 
     /// <summary>
@@ -229,16 +401,57 @@ public abstract class MapEventTestBase : IDisposable
     }
 
     /// <summary>
+    /// Adds a server <see cref="ExecutionCampaignBehavior"/> and registers its listeners, which the E2E campaign doesn't do,
+    /// so vanilla actions reach the blood feud patches.
+    /// </summary>
+    protected ExecutionCampaignBehavior AddServerExecutionCampaignBehavior()
+    {
+        ExecutionCampaignBehavior behavior = null!;
+        Server.Call(() =>
+        {
+            behavior = new ExecutionCampaignBehavior();
+            Campaign.Current.AddCampaignBehaviorManager(new CampaignBehaviorManager(new CampaignBehaviorBase[] { behavior }));
+            behavior.RegisterEvents();
+        });
+        return behavior;
+    }
+
+    /// <summary>
+    /// Requests a simulation of the context's battle for the client's party (the attacker unless <paramref name="partyId"/>
+    /// is given) and asserts the server accepts it.
+    /// </summary>
+    protected void StartAcceptedSimulation(EnvironmentInstance client, MapEventContext context, string? partyId = null)
+    {
+        var requestId = System.Guid.NewGuid().ToString();
+        Server.Resolve<IMessageBroker>().Publish(client.NetPeer, new NetworkBattleStartRequest(
+            requestId, (int)BattleStartMode.Simulation, context.MapEventId, partyId ?? context.AttackerPartyId));
+        Assert.True(Assert.Single(Server.NetworkSentMessages.GetMessages<NetworkBattleStartReply>(),
+            reply => reply.RequestId == requestId).Accepted);
+    }
+
+    /// <summary>
+    /// Points the static <see cref="BattleStartCoordinator.Instance"/> the consequence patches read at
+    /// <paramref name="client"/>'s coordinator, because E2E clients share process statics.
+    /// </summary>
+    private protected static BattleStartCoordinator UseBattleStartCoordinatorOf(EnvironmentInstance client)
+    {
+        var coordinator = client.Resolve<BattleStartCoordinator>();
+        AccessTools.Property(typeof(BattleStartCoordinator), nameof(BattleStartCoordinator.Instance)).SetValue(null, coordinator);
+        return coordinator;
+    }
+
+    /// <summary>
     /// Registers an already-synced hero/party pair as a player in every instance's player registry.
     /// </summary>
-    protected void RegisterAsPlayerParty(string controllerId, string heroId, string partyId)
+    protected void RegisterAsPlayerParty(string controllerId, string heroId, string partyId,
+        string clanId = "MyClanId", string characterObjectId = "MyCharacterObjectId")
     {
         void Register(EnvironmentInstance instance)
         {
             instance.Call(() =>
             {
                 var registry = instance.Resolve<IPlayerManager>();
-                registry.AddPlayer(new Player(controllerId, heroId, partyId, "MyClanId", "MyCharacterObjectId"));
+                registry.AddPlayer(new Player(controllerId, heroId, partyId, clanId, characterObjectId));
 
                 Assert.True(instance.ObjectManager.TryGetObject<MobileParty>(partyId, out var party));
                 Assert.True(registry.TryGetPlayer(controllerId, out var _));
@@ -274,22 +487,6 @@ public abstract class MapEventTestBase : IDisposable
             hero.PartyBelongedToAsPrisoner = captor.Party;
 
             Assert.Equal(captor.Party, hero.PartyBelongedToAsPrisoner);
-        }, MapEventDisabledMethods);
-    }
-
-    /// <summary>
-    /// Releases the hero with <paramref name="heroId"/> from captivity on the server, syncing the cleared
-    /// state to all clients.
-    /// </summary>
-    protected void EndCaptivity(string heroId)
-    {
-        Server.Call(() =>
-        {
-            Assert.True(Server.ObjectManager.TryGetObject<Hero>(heroId, out var hero));
-
-            hero.PartyBelongedToAsPrisoner = null;
-
-            Assert.Null(hero.PartyBelongedToAsPrisoner);
         }, MapEventDisabledMethods);
     }
 
@@ -357,7 +554,7 @@ public abstract class MapEventTestBase : IDisposable
             // attacker = captor (winner), defender = player party (loser)
             var mapEvent = GameObjectCreator.CreateInitializedObject<MapEvent>();
             mapEvent.MapEventVisual = MockMapEventVisual();
-            mapEvent.Initialize(captorParty.Party, playerParty.Party);
+            mapEvent.Initialize(captorParty.Party, playerParty.Party, new FieldBattleEventComponent(mapEvent));
 
             mapEvent.CaptureDefeatedPartyMembers(mapEvent.AttackerSide.Parties, mapEvent.DefenderSide.Parties);
         }, disabledMethods);
@@ -379,6 +576,21 @@ public abstract class MapEventTestBase : IDisposable
     /// </remarks>
     protected void DefeatPlayerByBattleStateSync(string playerHeroId, string playerPartyId, string captorPartyId)
     {
+        var mapEventId = CreateBattleStateDefeatMapEvent(playerHeroId, playerPartyId, captorPartyId);
+
+        CommitBattleStateDefeat(mapEventId);
+    }
+
+    /// <summary>
+    /// First half of <see cref="DefeatPlayerByBattleStateSync"/>: builds the synced battle the player is
+    /// about to lose (captor attacking, player party defending) and returns its id without committing a
+    /// result. Split out so a test can adjust world state that must exist during the commit but not during
+    /// <see cref="MapEvent.Initialize"/> — e.g. a besieger camp, whose presence makes Initialize walk the
+    /// siege graph's involved parties, which the headless siege fixture (disabled side initializers)
+    /// cannot satisfy.
+    /// </summary>
+    protected string CreateBattleStateDefeatMapEvent(string playerHeroId, string playerPartyId, string captorPartyId)
+    {
         string? mapEventId = null;
 
         Server.Call(() =>
@@ -394,10 +606,103 @@ public abstract class MapEventTestBase : IDisposable
             }
 
             // attacker = captor (winner), defender = player party (loser). Construction replicates the
-            // MapEvent (and its sides) to the clients, so the client below can resolve and finish it.
+            // MapEvent (and its sides) to the clients, so the committing client can resolve and finish it.
             var mapEvent = GameObjectCreator.CreateInitializedObject<MapEvent>();
             mapEvent.MapEventVisual = MockMapEventVisual();
-            mapEvent.Initialize(captorParty.Party, playerParty.Party);
+            mapEvent.Initialize(captorParty.Party, playerParty.Party, new FieldBattleEventComponent(mapEvent));
+
+            Assert.True(Server.ObjectManager.TryGetId(mapEvent, out mapEventId));
+        }, MapEventDisabledMethods);
+
+        Assert.NotNull(mapEventId);
+        return mapEventId!;
+    }
+
+    /// <summary>
+    /// Second half of <see cref="DefeatPlayerByBattleStateSync"/>: a client commits the captor's victory
+    /// for a battle built by <see cref="CreateBattleStateDefeatMapEvent"/>, which the server applies
+    /// authoritatively — capturing the defeated player there.
+    /// </summary>
+    protected void CommitBattleStateDefeat(string mapEventId)
+    {
+        var disabledMethods = MapEventDisabledMethods
+            .Append(AccessTools.Method(typeof(DefaultBattleRewardModel), nameof(DefaultBattleRewardModel.GetCaptureMemberChancesForWinnerParties)))
+            .Append(AccessTools.Method(typeof(MapEvent), "LootDefeatedPartyCasualties"))
+            .Append(AccessTools.Method(typeof(MapEvent), "LootDefeatedPartyItems"))
+            .Append(AccessTools.Method(typeof(MapEvent), "LootDefeatedPartyPrisoners"))
+            .Append(AccessTools.Method(typeof(MapEvent), "LootDefeatedPartyShips"))
+            .Append(AccessTools.Method(typeof(MapEvent), "CalculateMapEventResults"))
+            .Append(AccessTools.Method(typeof(MapEvent), "CommitCalculatedMapEventResults"))
+            .ToList();
+
+        // The client that fought the battle commits the result. Setting BattleState publishes the change,
+        // which the server applies authoritatively — capturing the defeated player there.
+        var client = Clients.First();
+        client.Call(() =>
+        {
+            Assert.True(client.ObjectManager.TryGetObject<MapEvent>(mapEventId, out var clientMapEvent));
+            clientMapEvent.BattleState = BattleState.AttackerVictory;
+        }, disabledMethods);
+    }
+
+    /// <summary>
+    /// Methods a surrender's battle resolution reaches that need a live campaign world: the capture-chance
+    /// model, the loot and result commit steps, and the finalize-time party move.
+    /// </summary>
+    protected IReadOnlyList<MethodBase> BattleMenuSurrenderDisabledMethods()
+        => MapEventDisabledMethods
+            .Append(AccessTools.Method(typeof(DefaultBattleRewardModel), nameof(DefaultBattleRewardModel.GetCaptureMemberChancesForWinnerParties)))
+            .Append(AccessTools.Method(typeof(MapEvent), "LootDefeatedPartyCasualties"))
+            .Append(AccessTools.Method(typeof(MapEvent), "LootDefeatedPartyItems"))
+            .Append(AccessTools.Method(typeof(MapEvent), "LootDefeatedPartyPrisoners"))
+            .Append(AccessTools.Method(typeof(MapEvent), "LootDefeatedPartyShips"))
+            .Append(AccessTools.Method(typeof(MapEvent), "CalculateMapEventResults"))
+            .Append(AccessTools.Method(typeof(MapEvent), "CommitCalculatedMapEventResults"))
+            .Append(AccessTools.Method(typeof(MapEvent), "MovePartyToSuitablePositionOnMapEventFinalize"))
+            .ToList();
+
+    /// <summary>
+    /// Simulates one or more ALLIED players losing a battle to <paramref name="captorPartyId"/> through the
+    /// <em>real</em> result path: the losers share the defender side, a client commits the captor's victory
+    /// <see cref="BattleState.AttackerVictory"/>, and the server applies it authoritatively — capturing every
+    /// defeated player there (the coop capture resolves each from the player registry in a prefix, before native
+    /// removes the side leaders). <see cref="DefeatPlayerByBattleStateSync"/> is the one-loser case.
+    /// </summary>
+    protected void DefeatAlliedPlayersByBattleStateSync(string captorPartyId, bool playersAreAttackers, params (string heroId, string partyId)[] players)
+    {
+        Assert.NotEmpty(players);
+
+        string? mapEventId = null;
+        Server.Call(() =>
+        {
+            Assert.True(Server.ObjectManager.TryGetObject<MobileParty>(captorPartyId, out var captorParty));
+
+            var loserParties = new MobileParty[players.Length];
+            using (new AllowedThread())
+            {
+                for (int i = 0; i < players.Length; i++)
+                {
+                    Assert.True(Server.ObjectManager.TryGetObject<Hero>(players[i].heroId, out var hero));
+                    Assert.True(Server.ObjectManager.TryGetObject<MobileParty>(players[i].partyId, out var party));
+                    party.MemberRoster.AddToCounts(hero.CharacterObject, 1);
+                    hero.PartyBelongedTo = party;
+                    loserParties[i] = party;
+                }
+            }
+
+            // The losing players share one side; the captor (winner) holds the other. The first loser is wired via
+            // Initialize, the rest joined onto the same side through the PartyBase.MapEventSide setter (the vanilla
+            // reinforcement entry point, which wires Side before the renown recalculation).
+            var mapEvent = GameObjectCreator.CreateInitializedObject<MapEvent>();
+            mapEvent.MapEventVisual = MockMapEventVisual();
+            if (playersAreAttackers)
+                mapEvent.Initialize(loserParties[0].Party, captorParty.Party, new FieldBattleEventComponent(mapEvent));
+            else
+                mapEvent.Initialize(captorParty.Party, loserParties[0].Party, new FieldBattleEventComponent(mapEvent));
+
+            var losingSide = playersAreAttackers ? mapEvent.AttackerSide : mapEvent.DefenderSide;
+            for (int i = 1; i < loserParties.Length; i++)
+                loserParties[i].Party.MapEventSide = losingSide;
 
             Assert.True(Server.ObjectManager.TryGetId(mapEvent, out mapEventId));
         }, MapEventDisabledMethods);
@@ -414,19 +719,26 @@ public abstract class MapEventTestBase : IDisposable
             .Append(AccessTools.Method(typeof(MapEvent), "CommitCalculatedMapEventResults"))
             .ToList();
 
-        // The client that fought the battle commits the result. Setting BattleState publishes the change,
-        // which the server applies authoritatively — capturing the defeated player there.
+        // The winning side is the captor's — the opposite of the players'.
+        var winningState = playersAreAttackers ? BattleState.DefenderVictory : BattleState.AttackerVictory;
         var client = Clients.First();
         client.Call(() =>
         {
             Assert.True(client.ObjectManager.TryGetObject<MapEvent>(mapEventId!, out var clientMapEvent));
-            clientMapEvent.BattleState = BattleState.AttackerVictory;
+            clientMapEvent.BattleState = winningState;
         }, disabledMethods);
     }
 
     /// <summary>
     /// Frees the captive player hero the way the live escape pop-up ("you were able to get away")
-    /// does: the owning client's <see cref="EndCaptivityAction"/> is intercepted locally and forwarded
+    /// does, through <see cref="ReleasePlayerByRequest"/>.
+    /// </summary>
+    protected void ReleasePlayerByEscapeRequest(EnvironmentInstance client, string heroId, string partyId)
+        => ReleasePlayerByRequest(client, heroId, partyId, EndCaptivityDetail.ReleasedAfterEscape);
+
+    /// <summary>
+    /// Frees the captive player hero the way a release from the captivity menus (escape, ransom) does:
+    /// the owning client's <see cref="EndCaptivityAction"/> is intercepted locally and forwarded
     /// as a <c>NetworkEndPlayerCaptivityAttempted</c> request, which the server applies
     /// authoritatively (<c>PlayerCaptivityServerHandler</c>) and replicates back. The wire message is
     /// sent directly from <paramref name="client"/> because the client-side intercept path resolves
@@ -434,10 +746,10 @@ public abstract class MapEventTestBase : IDisposable
     /// — the harness's main hero (E2ETestEnvironment.SetupMainHero) is a separate bootstrap hero, and
     /// no main party exists headlessly — so the local handler chain cannot fire for a test hero.
     /// </summary>
-    protected void ReleasePlayerByEscapeRequest(EnvironmentInstance client, string heroId, string partyId)
+    protected void ReleasePlayerByRequest(EnvironmentInstance client, string heroId, string partyId, EndCaptivityDetail detail)
     {
         var disabledMethods = MapEventDisabledMethods
-            // An escape releases from a still-active captor, so the server disengages the freed party
+            // A release from a still-active captor makes the server disengage the freed party
             // (TeleportPartyToOutSideOfEncounterRadius), which pathfinds for a reachable point and
             // needs a live map scene. The captor-defeated release path skips it (inactive captor).
             .Append(AccessTools.Method(typeof(MobileParty), nameof(MobileParty.TeleportPartyToOutSideOfEncounterRadius)))
@@ -448,7 +760,7 @@ public abstract class MapEventTestBase : IDisposable
             Assert.True(client.ObjectManager.TryGetObject<MobileParty>(partyId, out var party));
 
             client.Resolve<INetwork>().SendAll(new NetworkEndPlayerCaptivityAttempted(
-                heroId, partyId, party.Position, EndCaptivityDetail.ReleasedAfterEscape, null, 0));
+                heroId, partyId, party.Position, detail, null, 0));
         }, disabledMethods);
     }
 
@@ -505,6 +817,83 @@ public abstract class MapEventTestBase : IDisposable
     }
 
     /// <summary>
+    /// Releases a captured player through the same normal Party-screen command that the captor sends after
+    /// moving the player prisoner into the dummy left-hand dismissal roster.
+    /// </summary>
+    protected void ReleasePlayerByPartyScreenDiscard(string captorHeroId, string captorPartyId, string prisonerHeroId)
+    {
+        var disabledMethods = MapEventDisabledMethods
+            // A release from an active captor separates the restored party with campaign-map pathfinding.
+            // The headless environment has no map scene; the existing escape helper suppresses this same
+            // visual/navigation boundary while retaining the authoritative release state transition.
+            .Append(AccessTools.Method(typeof(MobileParty), nameof(MobileParty.TeleportPartyToOutSideOfEncounterRadius)))
+            .ToList();
+
+        Server.Call(() =>
+        {
+            Assert.True(Server.ObjectManager.TryGetObject<Hero>(captorHeroId, out var captorHero));
+            Assert.True(Server.ObjectManager.TryGetObject<MobileParty>(captorPartyId, out var captorParty));
+            Assert.True(Server.ObjectManager.TryGetObject<Hero>(prisonerHeroId, out var prisonerHero));
+            Assert.True(Server.ObjectManager.TryGetHandle(prisonerHero.CharacterObject, out var prisonerCharacterId));
+
+            var emptyRosterDelta = new TroopRosterData(Array.Empty<TroopRosterElementData>());
+            var message = new NetworkCompleteDoneLogic(
+                captorHeroId,
+                Array.Empty<FlattenedTroop>(),
+                Array.Empty<FlattenedTroop>(),
+                Array.Empty<FlattenedTroop>(),
+                emptyRosterDelta,
+                new TroopRosterData(new[]
+                {
+                    new TroopRosterElementData(prisonerCharacterId, 1, 0, 0),
+                }),
+                emptyRosterDelta,
+                new TroopRosterData(new[]
+                {
+                    new TroopRosterElementData(prisonerCharacterId, -1, 0, 0),
+                }),
+                captorParty.ItemRoster.ToArray(),
+                new UpgradedTroopHistoryData(new()),
+                null,
+                null,
+                0,
+                0,
+                0,
+                true,
+                captorParty.Position,
+                PartyScreenHelper.PartyScreenMode.Normal,
+                Server.Resolve<ITroopRosterInterface>().PackTroopRosterOrderData(captorParty.MemberRoster));
+
+            var playerManager = Server.Resolve<IPlayerManager>();
+            Assert.True(playerManager.TryGetPlayer(captorHero, out var captor));
+            Assert.True(playerManager.TryGetPeer(captor.ControllerId, out var captorPeer));
+
+            Server.Resolve<IMessageBroker>().Publish(captorPeer, message);
+        }, disabledMethods);
+    }
+
+    /// <summary>
+    /// Adds a prisoner count locally to one instance without replication, allowing tests to construct
+    /// malformed and divergent player-prisoner counts.
+    /// </summary>
+    protected void SeedPartyPrisoner(EnvironmentInstance instance, string partyId, string heroId, int count)
+    {
+        instance.Call(() =>
+        {
+            Assert.True(instance.ObjectManager.TryGetObject<MobileParty>(partyId, out var party));
+            Assert.True(instance.ObjectManager.TryGetObject<Hero>(heroId, out var hero));
+
+            using (new AllowedThread())
+            {
+                int index = party.PrisonRoster.FindIndexOfTroop(hero.CharacterObject);
+                Assert.True(index >= 0);
+                party.PrisonRoster.data[index]._number += count;
+                party.PrisonRoster._totalHeroes += count;
+            }
+        });
+    }
+
+    /// <summary>
     /// Asserts the prison roster of the party with <paramref name="partyId"/> holds exactly
     /// <paramref name="expected"/> prisoners on the given <paramref name="instance"/>. Guards the
     /// captor's side of a capture: the prisoner must be counted once everywhere — a replicated add
@@ -520,6 +909,148 @@ public abstract class MapEventTestBase : IDisposable
                 expected == party.PrisonRoster.TotalManCount,
                 $"[{instance.GetType().Name}] party {partyId} should have {expected} prisoners, has {party.PrisonRoster.TotalManCount}");
         });
+    }
+
+    /// <summary>
+    /// Removes one player prisoner only from the selected instance while preserving the hero's captivity
+    /// reference. This reproduces an authority whose roster element is already absent while a client still
+    /// holds the stale prisoner entry.
+    /// </summary>
+    protected void RemovePartyPrisonerLocally(EnvironmentInstance instance, string partyId, string heroId)
+    {
+        instance.Call(() =>
+        {
+            Assert.True(instance.ObjectManager.TryGetObject<MobileParty>(partyId, out var party));
+            Assert.True(instance.ObjectManager.TryGetObject<Hero>(heroId, out var hero));
+
+            using (new AllowedThread())
+            {
+                int index = party.PrisonRoster.FindIndexOfTroop(hero.CharacterObject);
+                Assert.True(index >= 0);
+                party.PrisonRoster.SetElementNumber(index, 0);
+                party.PrisonRoster.RemoveZeroCounts();
+                party.PrisonRoster.InitializeCachedData();
+                hero.PartyBelongedToAsPrisoner = party.Party;
+            }
+        });
+    }
+
+    /// <summary>
+    /// Asserts the exact count of one player hero in a party's prison roster.
+    /// </summary>
+    protected void AssertPlayerPrisonerCount(EnvironmentInstance instance, string partyId, string heroId, int expected)
+    {
+        instance.Call(() =>
+        {
+            Assert.True(instance.ObjectManager.TryGetObject<MobileParty>(partyId, out var party));
+            Assert.True(instance.ObjectManager.TryGetObject<Hero>(heroId, out var hero));
+            Assert.Equal(expected, party.PrisonRoster.GetTroopCount(hero.CharacterObject));
+        });
+    }
+
+    /// <summary>
+    /// Reads the member-roster man count of the party on the given instance. Baseline helper: harness
+    /// parties spawn with nondeterministic rosters, so tests assert relative to a snapshot, never absolute.
+    /// </summary>
+    protected int GetPartyManCount(EnvironmentInstance instance, string partyId)
+    {
+        int count = 0;
+        instance.Call(() =>
+        {
+            Assert.True(instance.ObjectManager.TryGetObject<MobileParty>(partyId, out var party));
+            count = party.MemberRoster.TotalManCount;
+        });
+        return count;
+    }
+
+    /// <summary>
+    /// Reads the member-roster man count of NON-hero elements only (see <see cref="GetPartyManCount"/>).
+    /// The capture/surrender transfer moves regular troops to the captor but never raw hero elements
+    /// (heroes are captured individually via TakePrisonerAction), so prisoner expectations build on this.
+    /// </summary>
+    protected int GetPartyNonHeroManCount(EnvironmentInstance instance, string partyId)
+    {
+        int count = 0;
+        instance.Call(() =>
+        {
+            Assert.True(instance.ObjectManager.TryGetObject<MobileParty>(partyId, out var party));
+            for (int i = 0; i < party.MemberRoster.Count; i++)
+            {
+                var element = party.MemberRoster.GetElementCopyAtIndex(i);
+                if (element.Character?.IsHero != true)
+                    count += Math.Max(element.Number, 0);
+            }
+        });
+        return count;
+    }
+
+    /// <summary>
+    /// Counts the live (alive, non-prisoner, non-depleted) hero elements in the member roster of the party
+    /// with <paramref name="partyId"/> — the heroes a capture takes prisoner individually via
+    /// <c>TakePrisonerAction</c>: the registered player hero through the native defeat path and every other
+    /// rider through the companion capture (BR-061). The harness lord party spawns with its own bootstrap
+    /// lord hero riding in the roster, so hero expectations must be counted, never hard-coded.
+    /// </summary>
+    protected int GetPartyLiveHeroCount(EnvironmentInstance instance, string partyId)
+    {
+        int count = 0;
+        instance.Call(() =>
+        {
+            Assert.True(instance.ObjectManager.TryGetObject<MobileParty>(partyId, out var party));
+            for (int i = 0; i < party.MemberRoster.Count; i++)
+            {
+                var element = party.MemberRoster.GetElementCopyAtIndex(i);
+                if (element.Character?.IsHero != true || element.Number <= 0) continue;
+
+                var hero = element.Character.HeroObject;
+                if (hero?.IsAlive == true && !hero.IsPrisoner)
+                    count++;
+            }
+        });
+        return count;
+    }
+
+    /// <summary>
+    /// Counts the capturable hero elements in the member roster of the party with <paramref name="partyId"/> —
+    /// like <see cref="GetPartyLiveHeroCount"/>, but ALSO excludes heroes carrying a battle
+    /// <see cref="Hero.DeathMark"/> (<c>DiedInBattle</c> / <c>DiedInLabor</c>). During an active map event
+    /// native <see cref="KillCharacterAction"/> defers the kill and only records a DeathMark, so a hero killed
+    /// in the current battle still reports <see cref="Hero.IsAlive"/> == true; those heroes are NOT taken
+    /// prisoner (matching native <c>MapEvent.CaptureDefeatedPartyMembers</c>), so a prisoner expectation must
+    /// exclude them — which <see cref="GetPartyLiveHeroCount"/> (aliveness only) would over-count.
+    /// </summary>
+    protected int GetPartyCapturableHeroCount(EnvironmentInstance instance, string partyId)
+    {
+        int count = 0;
+        instance.Call(() =>
+        {
+            Assert.True(instance.ObjectManager.TryGetObject<MobileParty>(partyId, out var party));
+            for (int i = 0; i < party.MemberRoster.Count; i++)
+            {
+                var element = party.MemberRoster.GetElementCopyAtIndex(i);
+                if (element.Character?.IsHero != true || element.Number <= 0) continue;
+
+                var hero = element.Character.HeroObject;
+                if (hero == null || !hero.IsAlive || hero.IsPrisoner) continue;
+                if (hero.DeathMark == KillCharacterAction.KillCharacterActionDetail.DiedInBattle
+                    || hero.DeathMark == KillCharacterAction.KillCharacterActionDetail.DiedInLabor) continue;
+
+                count++;
+            }
+        });
+        return count;
+    }
+
+    /// <summary>Reads the prison-roster man count of the party on the given instance (see <see cref="GetPartyManCount"/>).</summary>
+    protected int GetPartyPrisonerCount(EnvironmentInstance instance, string partyId)
+    {
+        int count = 0;
+        instance.Call(() =>
+        {
+            Assert.True(instance.ObjectManager.TryGetObject<MobileParty>(partyId, out var party));
+            count = party.PrisonRoster.TotalManCount;
+        });
+        return count;
     }
 
     /// <summary>
@@ -641,19 +1172,6 @@ public abstract class MapEventTestBase : IDisposable
     }
 
     /// <summary>
-    /// Clears <c>PlayerEncounter.Current</c> on the given <paramref name="instance"/>, simulating the player
-    /// leaving an encounter.
-    /// </summary>
-    protected void ClearPlayerEncounter(EnvironmentInstance instance)
-    {
-        instance.Call(() =>
-        {
-            Campaign.Current.PlayerEncounter = null;
-            Assert.Null(PlayerEncounter.Current);
-        }, MapEventDisabledMethods);
-    }
-
-    /// <summary>
     /// Asserts whether a <c>PlayerEncounter.Current</c> is active on the given <paramref name="instance"/>.
     /// </summary>
     protected void AssertHasPlayerEncounter(EnvironmentInstance instance, bool expected)
@@ -665,5 +1183,109 @@ public abstract class MapEventTestBase : IDisposable
             else
                 Assert.Null(PlayerEncounter.Current);
         }, MapEventDisabledMethods);
+    }
+
+    /// <summary>
+    /// Gives <paramref name="instance"/> the minimal campaign state <see cref="PlayerEncounter.Finish"/> needs to
+    /// run headless. With no menu context open, Finish writes <c>Campaign.Current.MapStateData.GameMenuId</c>,
+    /// which NREs when <see cref="MapStateData"/> is unset (the harness Campaign is constructor-skipped). Set it
+    /// to a real, empty <see cref="MapStateData"/>. Combined with a set <see cref="MobileParty.MainParty"/> (no
+    /// army/settlement/siege) and an encounter with a null map event (so <c>FinalizeBattle</c> no-ops) and no
+    /// encountered party (so the result path does not teleport), Finish then runs to completion and clears
+    /// <see cref="PlayerEncounter.Current"/>. Finish's own menu exit is guarded by the (null) menu context, but
+    /// the surrounding finalize handler's unconditional <c>GameMenu.ExitToLast</c> still needs disabling.
+    /// </summary>
+    protected void EnableHeadlessEncounterFinish(EnvironmentInstance instance)
+    {
+        instance.Call(() =>
+        {
+            if (Campaign.Current.MapStateData == null)
+                Campaign.Current.MapStateData = new MapStateData();
+        }, MapEventDisabledMethods);
+    }
+
+    /// <summary>Collects a client's staged hideout results through the loot screens from the campaign map.</summary>
+    protected void CollectHideoutResultsFromMap(EnvironmentInstance client, bool hasWaitingMenu, bool hasLoot)
+    {
+        var harmony = new Harmony($"hideout-loot-ui.{Guid.NewGuid()}");
+        harmony.Patch(AccessTools.Method(typeof(PartyScreenHelper), nameof(PartyScreenHelper.OpenScreenAsLoot)),
+            prefix: new HarmonyMethod(typeof(MapEventTestBase), nameof(OpenLootPartyScreen)));
+        harmony.Patch(AccessTools.Method(typeof(InventoryScreenHelper), nameof(InventoryScreenHelper.OpenScreenAsLoot)),
+            prefix: new HarmonyMethod(typeof(MapEventTestBase), nameof(OpenLootInventoryScreen)));
+        try
+        {
+            client.Call(() =>
+            {
+                var states = Game.Current.GameStateManager;
+                var mapState = states.CreateState<MapState>();
+                states._gameStates.Add(mapState);
+                if (hasWaitingMenu)
+                {
+                    var starter = new CampaignGameStarter(Campaign.Current.GameMenuManager, Campaign.Current.ConversationManager);
+                    starter.AddGameMenu("coop_hideout_waiting", "Waiting for another hero", _ => { });
+                    mapState._menuContext = Game.Current.ObjectManager.CreateObject<MenuContext>();
+                    mapState._menuContext.SwitchToMenu("coop_hideout_waiting");
+                }
+
+                var encounter = PlayerEncounter.Current;
+                encounter._alternativeReceivedLootShips = new List<Ship>();
+                new HideoutCampaignBehavior().game_menu_hideout_place_on_init(new MenuCallbackArgs(mapState, TextObject.GetEmpty()));
+                Assert.Same(encounter, PlayerEncounter.Current);
+                Assert.Null(MobileParty.MainParty.CurrentSettlement);
+                var missionState = ObjectHelper.SkipConstructor<MissionState>();
+                var previousMission = MissionState.Current;
+                MissionState.Current = missionState;
+                states._gameStates.Add(missionState);
+                try
+                {
+                    mapState.OnMapModeTick(0.1f);
+                    Assert.Equal(PlayerEncounterState.CaptureHeroes, encounter.EncounterState);
+                }
+                finally
+                {
+                    states._gameStates.Remove(missionState);
+                    MissionState.Current = previousMission;
+                }
+
+                mapState.OnMapModeTick(0.1f);
+                if (hasLoot)
+                {
+                    Assert.IsType<PartyState>(states.ActiveState);
+                    Assert.Equal(PlayerEncounterState.LootInventory, encounter.EncounterState);
+                    mapState.OnMapModeTick(0.1f);
+                    Assert.Equal(PlayerEncounterState.LootInventory, encounter.EncounterState);
+
+                    states._gameStates.RemoveAt(states._gameStates.Count - 1);
+                    mapState.OnMapModeTick(0.1f);
+                    Assert.IsType<InventoryState>(states.ActiveState);
+                    Assert.Equal(PlayerEncounterState.LootShips, encounter.EncounterState);
+                    mapState.OnMapModeTick(0.1f);
+                    Assert.Equal(PlayerEncounterState.LootShips, encounter.EncounterState);
+
+                    states._gameStates.RemoveAt(states._gameStates.Count - 1);
+                    mapState.OnMapModeTick(0.1f);
+                }
+                Assert.Null(PlayerEncounter.Current);
+                Assert.Null(MobileParty.MainParty.MapEvent);
+                Assert.Null(MobileParty.MainParty.CurrentSettlement);
+                Assert.Null(Campaign.Current.CurrentMenuContext);
+            }, MapTickDisabledMethods);
+        }
+        finally { harmony.UnpatchAll(harmony.Id); }
+    }
+
+    protected static bool OpenLootPartyScreen()
+    {
+        var states = Game.Current.GameStateManager;
+        states._gameStates.Add(states.CreateState<PartyState>());
+        return false;
+    }
+
+    protected static bool OpenLootInventoryScreen(Dictionary<PartyBase, ItemRoster> itemRostersToLoot)
+    {
+        Assert.True(itemRostersToLoot[PartyBase.MainParty].Sum(item => item.Amount) > 0);
+        var states = Game.Current.GameStateManager;
+        states._gameStates.Add(states.CreateState<InventoryState>());
+        return false;
     }
 }

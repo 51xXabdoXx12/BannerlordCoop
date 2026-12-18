@@ -1,40 +1,20 @@
-﻿using GameInterface.Serialization.External;
+﻿using Autofac;
+using Common.Serialization;
 using GameInterface.Serialization;
+using GameInterface.Serialization.External;
+using GameInterface.Tests.Bootstrap.Modules;
 using TaleWorlds.Core;
 using Xunit;
-using System.Reflection;
 using static TaleWorlds.Core.Equipment;
-using Autofac;
-using Common.Serialization;
-using GameInterface.Tests.Bootstrap.Modules;
 
 namespace GameInterface.Tests.Serialization.SerializerTests
 {
     public class EquipmentSerializationTest
     {
-        IContainer container;
+        ILifetimeScope container;
         public EquipmentSerializationTest()
         {
-            ContainerBuilder builder = new ContainerBuilder();
-
-            builder.RegisterModule<SerializationTestModule>();
-
-            container = builder.Build();
-        }
-
-        [Fact]
-        public void Equipment_Serialize()
-        {
-            Equipment equipment = new Equipment();
-
-            var factory = container.Resolve<IBinaryPackageFactory>();
-            EquipmentBinaryPackage package = new EquipmentBinaryPackage(equipment, factory);
-
-            package.Pack();
-
-            byte[] bytes = BinaryFormatterSerializer.Serialize(package);
-
-            Assert.NotEmpty(bytes);
+            container = SerializationTestContainer.BeginScope();
         }
 
         [Fact]
@@ -52,11 +32,11 @@ namespace GameInterface.Tests.Serialization.SerializerTests
 
             package.Pack();
 
-            byte[] bytes = BinaryFormatterSerializer.Serialize(package);
+            byte[] bytes = BinaryPackageSerializer.Serialize(package);
 
             Assert.NotEmpty(bytes);
 
-            object obj = BinaryFormatterSerializer.Deserialize(bytes);
+            object obj = BinaryPackageSerializer.Deserialize(bytes);
 
             Assert.IsType<EquipmentBinaryPackage>(obj);
 

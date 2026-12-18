@@ -1,60 +1,25 @@
 ﻿using Autofac;
+using Common.Serialization;
 using GameInterface.Serialization;
 using GameInterface.Serialization.External;
 using GameInterface.Services.ObjectManager;
 using GameInterface.Tests.Bootstrap;
 using GameInterface.Tests.Bootstrap.Modules;
-using System.Reflection;
 using System.Runtime.Serialization;
 using TaleWorlds.CampaignSystem.Settlements;
 using TaleWorlds.CampaignSystem.Settlements.Workshops;
-using TaleWorlds.ObjectSystem;
 using Xunit;
-using Common.Serialization;
 
 namespace GameInterface.Tests.Serialization.SerializerTests
 {
     public class WorkshopSerializationTest
     {
-        IContainer container;
+        ILifetimeScope container;
         public WorkshopSerializationTest()
         {
             GameBootStrap.Initialize();
 
-            ContainerBuilder builder = new ContainerBuilder();
-
-            builder.RegisterModule<SerializationTestModule>();
-
-            container = builder.Build();
-        }
-
-        [Fact]
-        public void Workshop_Serialize()
-        {
-            var objectManager = container.Resolve<IObjectManager>();
-
-            Settlement settlement = (Settlement)FormatterServices.GetUninitializedObject(typeof(Settlement));
-            Town town = (Town)FormatterServices.GetUninitializedObject(typeof(Town));
-
-            // Setup town to be referencable by id
-            objectManager.AddNewObject(town, out var townId);
-
-            // Set town of workshop settlement
-            settlement.Town = town;
-
-            Workshop Workshop = new Workshop(settlement, "ws");
-
-            town.Workshops = new Workshop[] { Workshop };
-
-            // Setup serialization
-            var factory = container.Resolve<IBinaryPackageFactory>();
-            WorkshopBinaryPackage package = new WorkshopBinaryPackage(Workshop, factory);
-
-            package.Pack();
-
-            byte[] bytes = BinaryFormatterSerializer.Serialize(package);
-
-            Assert.NotEmpty(bytes);
+            container = SerializationTestContainer.BeginScope();
         }
 
         [Fact]
@@ -81,11 +46,11 @@ namespace GameInterface.Tests.Serialization.SerializerTests
 
             package.Pack();
 
-            byte[] bytes = BinaryFormatterSerializer.Serialize(package);
+            byte[] bytes = BinaryPackageSerializer.Serialize(package);
 
             Assert.NotEmpty(bytes);
 
-            object obj = BinaryFormatterSerializer.Deserialize(bytes);
+            object obj = BinaryPackageSerializer.Deserialize(bytes);
 
             Assert.IsType<WorkshopBinaryPackage>(obj);
 

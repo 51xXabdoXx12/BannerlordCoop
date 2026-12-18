@@ -1,4 +1,5 @@
 ﻿using Common;
+using Common.BattleBenchmark;
 using Common.Logging;
 using Common.Messaging;
 using Common.Network;
@@ -6,47 +7,64 @@ using Common.PacketHandlers;
 using Common.Serialization;
 using Coop.Core.Client.Messages;
 using Coop.Core.Common.Network;
-using GameInterface;
+using Coop.Core.Common.Services.Connection.Messages;
+using Coop.Core.Common.Session.Messages;
+using Coop.Core.Common;
 using GameInterface.Services.GameDebug.Messages;
 using LiteNetLib;
 using Serilog;
 using System;
+using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Threading;
+using TaleWorlds.Localization;
 
 namespace Coop.Core.Client;
 
 /// <summary>
 /// Client used for Coop
 /// </summary>
-public interface ICoopClient : INetwork, IUpdateable, INetEventListener, IDisposable
+public interface ICoopClient : IRelayNetwork, IUpdateable, INetEventListener, IDisposable
 {
 }
 
 /// <inheritdoc cref="ICoopClient"/>
-public class CoopClient : CoopNetworkBase, ICoopClient
+public partial class CoopClient : CoopNetworkBase, ICoopClient
 {
     public override int Priority => 0;
-    
-    private static readonly ILogger Logger = LogManager.GetLogger<CoopClient>();
+    // The client's relays name the target controller, its mission route.
+    protected override bool RecordsRelayRoutes => true;
+    public IPEndPoint ServerEndpoint { get; private set; }
 
+    private static readonly ILogger Logger = LogManager.GetLogger<CoopClient>();
+    // A booting server answers each attempt at once, so retry sooner than after a timeout.
+    private static readonly TimeSpan ServerLoadingRetryDelay = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan ConnectionFailedRetryDelay = TimeSpan.FromSeconds(3);
     private readonly IMessageBroker messageBroker;
     private readonly IPacketManager packetManager;
+    private readonly IMessagePacketHandler messagePacketHandler;
     private bool isConnected = false;
     private bool reconnectPending = false;
     private DateTime reconnectAfter = DateTime.MinValue;
 
-    private IPEndPoint connectEndPoint;
-
     public CoopClient(
-        INetworkConfiguration config,
+        INetworkConfig config,
         IMessageBroker messageBroker,
         IPacketManager packetManager,
-        ICommonSerializer serializer) : base(config, serializer)
+        IMessagePacketHandler messagePacketHandler,
+        ICommonSerializer serializer,
+        IReliableMessageBatcher<NetPeer> reliableMessageBatcher,
+        CancellationTokenSource sessionCancellation,
+        // Optional so the tests that build this client directly don't need a recorder.
+        IBattleBenchmarkRecorder battleBenchmark = null)
+        : base(config, serializer, reliableMessageBatcher, sessionCancellation, battleBenchmark)
     {
         this.messageBroker = messageBroker;
         this.packetManager = packetManager;
+        this.messagePacketHandler = messagePacketHandler;
     }
 
     public override void OnConnectionRequest(ConnectionRequest request)
@@ -70,9 +88,22 @@ public class CoopClient : CoopNetworkBase, ICoopClient
     {
         try
         {
-            IPacket packet = (IPacket)serializer.Deserialize(reader.GetRemainingBytes());
+            byte[] payload = reader.GetRemainingBytes();
+            object received = serializer.Deserialize(payload);
+            battleBenchmark?.RecordPayloadReceived(received, payload.Length);
 
-            packetManager.HandleReceive(peer, packet);
+            if (received is IPacket packet)
+            {
+                packetManager.HandleReceive(peer, packet);
+            }
+            else if (received is IMessage message)
+            {
+                messagePacketHandler.PublishEvent(peer, message);
+            }
+            else
+            {
+                Logger.Error("Received payload deserialized to neither IPacket nor IMessage: {Type}", received?.GetType());
+            }
         }
         catch (Exception ex)
         {
@@ -91,47 +122,155 @@ public class CoopClient : CoopNetworkBase, ICoopClient
         {
             isConnected = true;
 
-            messageBroker.Publish(this, new SendInformationMessage("Connected! Please wait for transfer"));
+            var connected = new TextObject("{=str_coop_connection_connected_wait_transfer}Connected! Please wait for transfer");
+            messageBroker.Publish(this, new ShowLocalizedInformation(connected));
             messageBroker.Publish(this, new NetworkConnected());
         }
     }
 
     public override void OnPeerDisconnected(NetPeer peer, DisconnectInfo disconnectInfo)
     {
+        if (!isConnected && disconnectInfo.Reason == DisconnectReason.ConnectionRejected)
+        {
+            var rejectCode = ConnectionRejectPayload.Read(disconnectInfo.AdditionalData, out byte loadProgress);
+            if (rejectCode == ConnectionRejectCode.ServerLoading)
+            {
+                Logger.Debug("Server is loading ({Progress}%), retrying", loadProgress);
+                messageBroker.Publish(this, new ServerLoadProgressReceived(loadProgress));
+                ScheduleReconnect(ServerLoadingRetryDelay);
+                return;
+            }
+
+            reconnectPending = false;
+
+            Logger.Warning("Connection rejected by server: {Reason}", rejectCode);
+            GameThread.RunSafe(() =>
+            {
+                TextObject rejected = GetRejectMessage(rejectCode);
+                messageBroker.Publish(this, new SendPopupMessage(rejected));
+                messageBroker.Publish(this, new EndCoopMode());
+            }, context: "ConnectionRejected");
+            return;
+        }
+
         if (isConnected == true)
         {
+            isConnected = false;
+            var serverReason = ReadDisconnectReason(disconnectInfo);
             messageBroker.Publish(this, new SendInformationMessage(disconnectInfo.Reason.ToString()));
-            messageBroker.Publish(this, new NetworkDisconnected(disconnectInfo));
+            var info = WithoutReader(disconnectInfo);
+            messageBroker.Publish(this, new NetworkDisconnected(info, serverReason));
         }
         else
         {
             // During auto-connect, the client may attempt to connect before the server has finished
             // registering game objects and opened joining. Schedule a retry until it's accepted.
-            Logger.Warning("Connection attempt failed ({Reason}), retrying in 3 seconds...", disconnectInfo.Reason);
-            reconnectPending = true;
-            reconnectAfter = DateTime.UtcNow.AddSeconds(3);
+            Logger.Warning("Connection attempt to {Endpoint} failed ({Reason}), retrying in {DelaySeconds} seconds...",
+                ServerEndpoint, disconnectInfo.Reason, ConnectionFailedRetryDelay.TotalSeconds);
+            var retryingText = new TextObject("{=str_coop_connection_retrying}Retrying connection to server...");
+            messageBroker.Publish(this, new ShowLocalizedInformation(retryingText));
+            ScheduleReconnect(ConnectionFailedRetryDelay);
         }
     }
 
+    // Arms Update to reconnect once delay has passed.
+    private void ScheduleReconnect(TimeSpan delay)
+    {
+        reconnectAfter = DateTime.UtcNow + delay;
+        reconnectPending = true;
+    }
+
+    private static string ReadDisconnectReason(DisconnectInfo disconnectInfo)
+    {
+        var data = disconnectInfo.AdditionalData;
+        if (data == null || data.IsNull) return null;
+        if (disconnectInfo.Reason != DisconnectReason.RemoteConnectionClose) return null;
+
+        try
+        {
+            string reason = data.GetString(128);
+            return data.EndOfData ? reason : null;
+        }
+        catch (ArgumentException ex)
+        {
+            // GetString throws ArgumentException subtypes on short data or invalid UTF-8.
+            Logger.Warning(ex, "Server sent a malformed disconnect reason");
+            return null;
+        }
+    }
+
+    private static TextObject GetRejectMessage(ConnectionRejectCode rejectCode)
+    {
+        switch (rejectCode)
+        {
+            case ConnectionRejectCode.IncorrectPassword:
+                return new TextObject("{=str_coop_connection_rejected_incorrect_password}The server password is incorrect.");
+            case ConnectionRejectCode.ServerRestarting:
+                return ConnectionTexts.ServerRestarting;
+            default:
+                return new TextObject("{=str_coop_connection_rejected}The server rejected the connection.");
+        }
+    }
+
+    /// <summary>Opens the client socket on the configured bind address and connects to the configured server.</summary>
     public override void Start()
     {
-        messageBroker.Publish(this, new SendInformationMessage("Connecting..."));
+        var connecting = new TextObject("{=str_coop_connection_connecting}Connecting...");
+        messageBroker.Publish(this, new ShowLocalizedInformation(connecting));
 
         if (isConnected)
         {
-            Dispose();
+            return;
         }
 
         reconnectPending = false;
         reconnectAfter = DateTime.MinValue;
 
-        netManager.Start();
+        var ip = ResolveConnectAddress(Config.Address, preferIPv6: false);
+        ServerEndpoint = new IPEndPoint(ip, Config.Port);
 
-        var ip = ResolveConnectAddress(Configuration.Address, preferIPv6: false);
-        connectEndPoint = new IPEndPoint(ip, Configuration.Port);
+        if (!HasCompatibleLiteNetLib()) return;
 
-        Logger.Information("Attempting connection to {Endpoint}...", connectEndPoint);
-        netManager.Connect(connectEndPoint, Configuration.Token);
+        netManager.Start(Config.BindAddressIPv4, Config.BindAddressIPv6, 0);
+        StartNetworkPoller();
+
+        Logger.Information("Attempting connection to {Endpoint}...", ServerEndpoint);
+        netManager.Connect(ServerEndpoint, Config.Token);
+    }
+
+    private bool HasCompatibleLiteNetLib()
+    {
+        if (typeof(NetManager).GetMethod(nameof(NetManager.PollEvents), new[] { typeof(int) }) != null)
+            return true;
+
+        var assembly = typeof(NetManager).Assembly;
+        var path = assembly.Location;
+        string sha256 = "unavailable";
+        try
+        {
+            using (var stream = File.OpenRead(path))
+            using (var hasher = SHA256.Create())
+                sha256 = BitConverter.ToString(hasher.ComputeHash(stream)).Replace("-", "").ToLowerInvariant();
+        }
+        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException)
+        {
+            Logger.Warning(ex, "Could not hash loaded LiteNetLib assembly at {Path}", path);
+        }
+
+        Logger.Error("Loaded LiteNetLib lacks NetManager.PollEvents(Int32): path={Path}, version={Version}, sha256={Sha256}",
+            path, assembly.GetName().Version, sha256);
+        // Let the join caller return before teardown, and keep its popup after session cancellation.
+        using (GameThread.ActivateCancellation(CancellationToken.None))
+        {
+            GameThread.EnqueueSafe(() =>
+            {
+                var incompatible = new TextObject("{=str_coop_connection_incompatible_litenetlib}" +
+                    "Bannerlord loaded a LiteNetLib.dll that Coop cannot use. Close the game, check Coop_client.log for its loaded path, then remove or update that copy and reinstall Coop. If joining still fails, send the new log to support.");
+                messageBroker.Publish(this, new SendPopupMessage(incompatible));
+                messageBroker.Publish(this, new EndCoopMode());
+            }, context: "IncompatibleLiteNetLib");
+        }
+        return false;
     }
 
     private static IPAddress ResolveConnectAddress(string address, bool preferIPv6)
@@ -173,15 +312,24 @@ public class CoopClient : CoopNetworkBase, ICoopClient
 
     public override void Update(TimeSpan frameTime)
     {
+#if DEBUG
+        if (Interlocked.Exchange(ref transportDropRequested, 0) != 0)
+        {
+            // Close between polls so no local disconnect handler takes the client out of the mission.
+            netManager.Stop();
+            return;
+        }
+#endif
+
         netManager.PollEvents();
+
+        // Send any sub-budget aggregated messages so nothing waits longer than one poll interval.
+        FlushPendingMessages();
 
         if (reconnectPending && DateTime.UtcNow >= reconnectAfter)
         {
             reconnectPending = false;
-
-            messageBroker.Publish(this, new SendInformationMessage($"Retrying connection to {connectEndPoint}..."));
-            Logger.Information("Retrying connection to {Endpoint}...", connectEndPoint);
-            netManager.Connect(connectEndPoint, Configuration.Token);
+            netManager.Connect(ServerEndpoint, Config.Token);
         }
     }
 

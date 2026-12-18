@@ -1,14 +1,9 @@
-﻿using Common.Logging;
-using Common.Messaging;
-using GameInterface.Services.HeroDevelopers.Messages;
+﻿using Common;
+using Common.Logging;
+using GameInterface.Policies;
 using HarmonyLib;
 using Serilog;
-using System;
-using System.Collections.Generic;
-using System.Text;
 using TaleWorlds.CampaignSystem.CharacterDevelopment;
-using TaleWorlds.Core;
-using TaleWorlds.Library;
 
 namespace GameInterface.Services.HeroDevelopers.Patches
 {
@@ -17,16 +12,17 @@ namespace GameInterface.Services.HeroDevelopers.Patches
     {
         private static readonly ILogger Logger = LogManager.GetLogger<HeroDeveloper>();
 
-        [HarmonyPatch("GainRawXp")]
+        [HarmonyPatch(nameof(HeroDeveloper.GainRawXp))]
         [HarmonyPrefix]
-        public static bool GainRawXp(ref HeroDeveloper __instance, float rawXp, bool shouldNotify)
+        public static bool GainRawXpPrefix(ref HeroDeveloper __instance, float rawXp, bool shouldNotify)
         {
-            // Publish message with data
-            var message = new RawXpGain(__instance, rawXp, shouldNotify);
-            MessageBroker.Instance.Publish(__instance, message);
+            // Call original if we call this function
+            if (CallOriginalPolicy.IsOriginalAllowed()) return true;
 
-            // Skip original to override original client saving
-            return false;
+            // Don't allow clients to change raw xp
+            if (ModInformation.IsClient) return false;
+
+            return true;
         }
     }
 }

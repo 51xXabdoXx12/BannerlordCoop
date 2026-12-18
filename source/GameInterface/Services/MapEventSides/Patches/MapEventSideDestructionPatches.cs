@@ -2,17 +2,13 @@
 using Common.Logging;
 using Common.Messaging;
 using GameInterface.Policies;
+using GameInterface.Services.MapEventParties.Messages;
 using GameInterface.Services.MapEventSides.Messages;
+using GameInterface.Services.MobileParties.Extensions;
 using HarmonyLib;
 using Serilog;
-using System;
-using System.Collections.Generic;
-using System.Reflection;
-using System.Reflection.Emit;
-using System.Text;
 using TaleWorlds.CampaignSystem.MapEvents;
 using TaleWorlds.CampaignSystem.Party;
-using TaleWorlds.Library;
 using TaleWorlds.LinQuick;
 
 namespace GameInterface.Services.MapEvents.Patches;
@@ -24,6 +20,7 @@ internal class MapEventSideDestructionPatches
 
     [HarmonyPatch(nameof(MapEventSide.RemovePartyInternal))]
     [HarmonyPrefix]
+    [HarmonyPriority(Priority.First)]
     static bool Prefix(MapEventSide __instance, PartyBase party)
     {
         // Call original if we call this function
@@ -38,7 +35,22 @@ internal class MapEventSideDestructionPatches
         }
 
         MapEventParty mapEventParty = __instance._battleParties[index];
+
+        // Flush before removal detaches the party from the side. Once the last party leaves,
+        // finalization can no longer discover its pending contribution through the map-event graph.
+        if (ModInformation.IsServer)
+            MessageBroker.Instance.Publish(__instance,
+                new MapEventContributionFlushRequested(mapEventParty));
+
+        __instance.InvalidateSimulationSetup();
         __instance._battleParties.RemoveAt(index);
+
+        // Player departures use NetworkPartyLeftBattle; AI removal must precede finalization callbacks.
+        if (ModInformation.IsServer &&
+            !__instance.MapEvent.IsFinalized &&
+            party.MobileParty?.IsPlayerParty() != true)
+            MessageBroker.Instance.Publish(__instance, new MapEventPartyRemoved(__instance, mapEventParty));
+
         __instance._mapEvent.RemoveInvolvedPartyInternal(mapEventParty);
         if (__instance.LeaderParty == party)
         {
@@ -50,7 +62,15 @@ internal class MapEventSideDestructionPatches
                 __instance.CacheLeaderSimulationModifier();
                 return false;
             }
-            __instance.MapEvent.FinalizeEvent();
+
+            // Skip when the event is already finalizing: FinalizeEventAux empties the sides through
+            // HandleMapEventEnd, so this last-party removal re-enters here mid-finalize. Re-finalizing then
+            // is a no-op vanilla guards with IsFinalized, but it re-runs the finalize side effects. Only
+            // finalize when this removal is what ends the battle.
+            if (!__instance.MapEvent.IsFinalized)
+            {
+                __instance.MapEvent.FinalizeEvent();
+            }
         }
 
         return false;

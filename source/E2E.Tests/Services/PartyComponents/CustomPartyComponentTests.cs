@@ -1,8 +1,4 @@
-﻿using E2E.Tests.Environment;
-using E2E.Tests.Util;
-using GameInterface.Services.ObjectManager;
-using GameInterface.Services.PartyComponents.Patches.CustomPartyComponents;
-using GameInterface.Services.WeaponDesigns.Messages;
+﻿using E2E.Tests.Util;
 using TaleWorlds.CampaignSystem;
 using TaleWorlds.CampaignSystem.Party;
 using TaleWorlds.CampaignSystem.Party.PartyComponents;
@@ -31,7 +27,7 @@ public class CustomPartyComponentTests : SyncTestBase
         HarmonyLib.AccessTools.Field(typeof(CustomPartyComponent), nameof(CustomPartyComponent._owner)).SetValue(component, null);
 
         // _name is initialized to TextObject("") in the CustomPartyComponent constructor
-        TestEnvironment.AssertField<CustomPartyComponent, TextObject>(nameof(CustomPartyComponent._name), new TextObject("name"), PartyId, new TextObject(""));
+        TestEnvironment.AssertField<CustomPartyComponent, TextObject>(nameof(CustomPartyComponent._name), new TextObject("name", new()), PartyId, new TextObject(""));
         TestEnvironment.AssertReferenceField<CustomPartyComponent, Settlement>(nameof(CustomPartyComponent._homeSettlement), PartyId);
         TestEnvironment.AssertReferenceField<CustomPartyComponent, Hero>(nameof(CustomPartyComponent._owner), PartyId);
         TestEnvironment.AssertField<CustomPartyComponent, float>(nameof(CustomPartyComponent._customPartyBaseSpeed), 5f, PartyId, 2f);
@@ -72,36 +68,5 @@ public class CustomPartyComponentTests : SyncTestBase
             Assert.True(client.ObjectManager.TryGetObject<MobileParty>(partyId, out var newParty));
             Assert.IsType<CustomPartyComponent>(newParty.PartyComponent);
         }
-    }
-
-    [Fact]
-    public void ClientCreateParty_DoesNothing()
-    {
-        // Arrange
-        var server = TestEnvironment.Server;
-        var client1 = TestEnvironment.Clients.First();
-
-
-        // Act
-        PartyComponent? partyComponent = null;
-        Settlement settlement = new Settlement();
-        Clan clan = new Clan();
-        client1.Call(() =>
-        {
-            partyComponent = new CustomPartyComponent(settlement, 
-                new TextObject(""), 
-                new Hero(), 
-                "test", 
-                "testH", 
-                1f, 
-                false,
-                new CustomPartyComponent.InitializationArgs(new CampaignVec2(new Vec2(2, 2), true), 2f, clan));
-        });
-
-        Assert.NotNull(partyComponent);
-
-
-        // Assert
-        Assert.False(client1.ObjectManager.TryGetId(partyComponent, out var _));
     }
 }

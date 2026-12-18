@@ -1,9 +1,12 @@
-﻿using Common.Logging;
+﻿using Common;
+using Common.Logging;
 using Common.Messaging;
 using Common.Network;
+using Common.Util;
 using GameInterface.Services.Heroes.Messages.Collections;
 using GameInterface.Services.ObjectManager;
 using Serilog;
+using System;
 using TaleWorlds.CampaignSystem;
 using TaleWorlds.CampaignSystem.Party.PartyComponents;
 using TaleWorlds.CampaignSystem.Settlements;
@@ -27,9 +30,6 @@ namespace GameInterface.Services.Heroes.Handlers
             this.messageBroker = messageBroker;
             this.objectManager = objectManager;
             this.network = network;
-            messageBroker.Subscribe<VolunteerTypesArrayUpdated>(Handle);
-            messageBroker.Subscribe<NetworkUpdateArray>(Handle);
-
             messageBroker.Subscribe<ChildrenListUpdated>(Handle);
             messageBroker.Subscribe<NetworkUpdateChildrenList>(Handle);
 
@@ -37,11 +37,6 @@ namespace GameInterface.Services.Heroes.Handlers
             messageBroker.Subscribe<NetworkUpdateCaravanList>(Handle);
             messageBroker.Subscribe<CaravanListRemoved>(Handle);
             messageBroker.Subscribe<NetworkRemoveCaravanList>(Handle);
-
-            messageBroker.Subscribe<AlleyListUpdated>(Handle);
-            messageBroker.Subscribe<NetworkUpdateAlleyList>(Handle);
-            messageBroker.Subscribe<AlleyListRemoved>(Handle);
-            messageBroker.Subscribe<NetworkRemoveAlleyList>(Handle);
 
             messageBroker.Subscribe<WorkshopListUpdated>(Handle);
             messageBroker.Subscribe<NetworkUpdateWorkshopList>(Handle);
@@ -51,9 +46,6 @@ namespace GameInterface.Services.Heroes.Handlers
 
         public void Dispose()
         {
-            messageBroker.Unsubscribe<VolunteerTypesArrayUpdated>(Handle);
-            messageBroker.Unsubscribe<NetworkUpdateArray>(Handle);
-
             messageBroker.Unsubscribe<ChildrenListUpdated>(Handle);
             messageBroker.Unsubscribe<NetworkUpdateChildrenList>(Handle);
 
@@ -62,43 +54,18 @@ namespace GameInterface.Services.Heroes.Handlers
             messageBroker.Unsubscribe<CaravanListRemoved>(Handle);
             messageBroker.Unsubscribe<NetworkRemoveCaravanList>(Handle);
 
-            messageBroker.Unsubscribe<AlleyListUpdated>(Handle);
-            messageBroker.Unsubscribe<NetworkUpdateAlleyList>(Handle);
-            messageBroker.Unsubscribe<AlleyListRemoved>(Handle);
-            messageBroker.Unsubscribe<NetworkRemoveAlleyList>(Handle);
-
             messageBroker.Unsubscribe<WorkshopListUpdated>(Handle);
             messageBroker.Unsubscribe<NetworkUpdateWorkshopList>(Handle);
             messageBroker.Unsubscribe<WorkshopListRemoved>(Handle);
             messageBroker.Unsubscribe<NetworkRemoveWorkshopList>(Handle);
         }
 
-        private void Handle(MessagePayload<VolunteerTypesArrayUpdated> payload)
-        {
-            var data = payload.What;
-
-            if (!TryGetId(data.Instance, out string HeroId)) return;
-            if (!TryGetId(data.Value, out string CharacterObjectId) && data.Value != null) return;
-
-            network.SendAll(new NetworkUpdateArray(HeroId, CharacterObjectId, data.Index));
-        }
-
-        private void Handle(MessagePayload<NetworkUpdateArray> payload)
-        {
-            var data = payload.What;
-
-            if (!objectManager.TryGetObject(data.HeroId, out Hero hero)) return;
-            if (!objectManager.TryGetObject(data.ValueId, out CharacterObject characterObject) && data.ValueId != null) return;
-
-            hero.VolunteerTypes[data.Index] = characterObject;
-        }
-
         private void Handle(MessagePayload<ChildrenListUpdated> payload)
         {
             var data = payload.What;
 
-            if (!TryGetId(data.Instance, out string HeroId)) return;
-            if (!TryGetId(data.Value, out string ChildId)) return;
+            if (!TryGetHandle(data.Instance, out uint HeroId)) return;
+            if (!TryGetHandle(data.Value, out uint ChildId)) return;
 
             network.SendAll(new NetworkUpdateChildrenList(HeroId, ChildId));
         }
@@ -107,18 +74,31 @@ namespace GameInterface.Services.Heroes.Handlers
         {
             var data = payload.What;
 
-            if (!objectManager.TryGetObject(data.HeroId, out Hero hero)) return;
-            if (!objectManager.TryGetObject(data.ValueId, out Hero child)) return;
+            GameThread.Run(() =>
+            {
+                try
+                {
+                    if (!objectManager.TryGetObject(data.HeroId, out Hero hero)) return;
+                    if (!objectManager.TryGetObject(data.ValueId, out Hero child)) return;
 
-            hero._children.Add(child);
+                    using (new AllowedThread())
+                    {
+                        hero._children.Add(child);
+                    }
+                }
+                catch (Exception e)
+                {
+                    Logger.Error(e, "Failed to apply NetworkUpdateChildrenList");
+                }
+            });
         }
 
         private void Handle(MessagePayload<CaravanListUpdated> payload)
         {
             var data = payload.What;
 
-            if (!TryGetId(data.Instance, out string HeroId)) return;
-            if (!TryGetId(data.Value, out string CaravanId)) return;
+            if (!TryGetHandle(data.Instance, out uint HeroId)) return;
+            if (!TryGetHandle(data.Value, out uint CaravanId)) return;
 
             network.SendAll(new NetworkUpdateCaravanList(HeroId, CaravanId));
         }
@@ -127,18 +107,31 @@ namespace GameInterface.Services.Heroes.Handlers
         {
             var data = payload.What;
 
-            if (!objectManager.TryGetObject(data.HeroId, out Hero hero)) return;
-            if (!objectManager.TryGetObject(data.ValueId, out PartyComponent caravan)) return;
+            GameThread.Run(() =>
+            {
+                try
+                {
+                    if (!objectManager.TryGetObject(data.HeroId, out Hero hero)) return;
+                    if (!objectManager.TryGetObject(data.ValueId, out PartyComponent caravan)) return;
 
-            hero.OwnedCaravans.Add((CaravanPartyComponent)caravan);
+                    using (new AllowedThread())
+                    {
+                        hero.OwnedCaravans.Add((CaravanPartyComponent)caravan);
+                    }
+                }
+                catch (Exception e)
+                {
+                    Logger.Error(e, "Failed to apply NetworkUpdateCaravanList");
+                }
+            });
         }
 
         private void Handle(MessagePayload<CaravanListRemoved> payload)
         {
             var data = payload.What;
 
-            if (!TryGetId(data.Instance, out string HeroId)) return;
-            if (!TryGetId(data.Value, out string CaravanId)) return;
+            if (!TryGetHandle(data.Instance, out uint HeroId)) return;
+            if (!TryGetHandle(data.Value, out uint CaravanId)) return;
 
             network.SendAll(new NetworkRemoveCaravanList(HeroId, CaravanId));
         }
@@ -147,58 +140,31 @@ namespace GameInterface.Services.Heroes.Handlers
         {
             var data = payload.What;
 
-            if (!objectManager.TryGetObject(data.HeroId, out Hero hero)) return;
-            if (!objectManager.TryGetObject(data.ValueId, out PartyComponent caravan)) return;
+            GameThread.Run(() =>
+            {
+                try
+                {
+                    if (!objectManager.TryGetObject(data.HeroId, out Hero hero)) return;
+                    if (!objectManager.TryGetObject(data.ValueId, out PartyComponent caravan)) return;
 
-            hero.OwnedCaravans.Remove((CaravanPartyComponent)caravan);
-        }
-
-        private void Handle(MessagePayload<AlleyListUpdated> payload)
-        {
-            var data = payload.What;
-
-            if (!TryGetId(data.Instance, out string HeroId)) return;
-            if (!TryGetId(data.Value, out string AlleyId)) return;
-
-            network.SendAll(new NetworkUpdateAlleyList(HeroId, AlleyId));
-        }
-
-        private void Handle(MessagePayload<NetworkUpdateAlleyList> payload)
-        {
-            var data = payload.What;
-
-            if (!objectManager.TryGetObject(data.HeroId, out Hero hero)) return;
-            if (!objectManager.TryGetObject(data.ValueId, out Alley alley)) return;
-
-            hero.OwnedAlleys.Add(alley);
-        }
-
-        private void Handle(MessagePayload<AlleyListRemoved> payload)
-        {
-            var data = payload.What;
-
-            if (!TryGetId(data.Instance, out string HeroId)) return;
-            if (!TryGetId(data.Value, out string AlleyId)) return;
-
-            network.SendAll(new NetworkRemoveAlleyList(HeroId, AlleyId));
-        }
-
-        private void Handle(MessagePayload<NetworkRemoveAlleyList> payload)
-        {
-            var data = payload.What;
-
-            if (!objectManager.TryGetObject(data.HeroId, out Hero hero)) return;
-            if (!objectManager.TryGetObject(data.ValueId, out Alley alley)) return;
-
-            hero.OwnedAlleys.Remove(alley);
+                    using (new AllowedThread())
+                    {
+                        hero.OwnedCaravans.Remove((CaravanPartyComponent)caravan);
+                    }
+                }
+                catch (Exception e)
+                {
+                    Logger.Error(e, "Failed to apply NetworkRemoveCaravanList");
+                }
+            });
         }
 
         private void Handle(MessagePayload<WorkshopListUpdated> payload)
         {
             var data = payload.What;
 
-            if (!TryGetId(data.Instance, out string HeroId)) return;
-            if (!TryGetId(data.Value, out string WorkshopId)) return;
+            if (!TryGetHandle(data.Instance, out uint HeroId)) return;
+            if (!TryGetHandle(data.Value, out uint WorkshopId)) return;
 
             network.SendAll(new NetworkUpdateWorkshopList(HeroId, WorkshopId));
         }
@@ -207,18 +173,34 @@ namespace GameInterface.Services.Heroes.Handlers
         {
             var data = payload.What;
 
-            if (!objectManager.TryGetObject(data.HeroId, out Hero hero)) return;
-            if (!objectManager.TryGetObject(data.ValueId, out Workshop workshop)) return;
+            GameThread.Run(() =>
+            {
+                try
+                {
+                    if (!objectManager.TryGetObject(data.HeroId, out Hero hero)) return;
+                    if (!objectManager.TryGetObject(data.ValueId, out Workshop workshop)) return;
 
-            hero._ownedWorkshops.Add(workshop);
+                    using (new AllowedThread())
+                    {
+                        if (!hero._ownedWorkshops.Contains(workshop))
+                        {
+                            hero._ownedWorkshops.Add(workshop);
+                        }
+                    }
+                }
+                catch (Exception e)
+                {
+                    Logger.Error(e, "Failed to apply NetworkUpdateWorkshopList");
+                }
+            });
         }
 
         private void Handle(MessagePayload<WorkshopListRemoved> payload)
         {
             var data = payload.What;
 
-            if (!TryGetId(data.Instance, out string HeroId)) return;
-            if (!TryGetId(data.Value, out string WorkshopId)) return;
+            if (!TryGetHandle(data.Instance, out uint HeroId)) return;
+            if (!TryGetHandle(data.Value, out uint WorkshopId)) return;
 
             network.SendAll(new NetworkRemoveWorkshopList(HeroId, WorkshopId));
         }
@@ -227,20 +209,33 @@ namespace GameInterface.Services.Heroes.Handlers
         {
             var data = payload.What;
 
-            if (!objectManager.TryGetObject(data.HeroId, out Hero hero)) return;
-            if (!objectManager.TryGetObject(data.ValueId, out Workshop workshop)) return;
+            GameThread.Run(() =>
+            {
+                try
+                {
+                    if (!objectManager.TryGetObject(data.HeroId, out Hero hero)) return;
+                    if (!objectManager.TryGetObject(data.ValueId, out Workshop workshop)) return;
 
-            hero._ownedWorkshops.Remove(workshop);  
+                    using (new AllowedThread())
+                    {
+                        hero._ownedWorkshops.Remove(workshop);
+                    }
+                }
+                catch (Exception e)
+                {
+                    Logger.Error(e, "Failed to apply NetworkRemoveWorkshopList");
+                }
+            });
         }
 
-        private bool TryGetId<T>(T value, out string id)
+        private bool TryGetHandle<T>(T value, out uint handle)
         {
-            id = null;
+            handle = 0;
             if (value == null) return false;
 
-            if (!objectManager.TryGetId(value, out id))
+            if (!objectManager.TryGetHandle(value, out handle))
             {
-                Logger.Error("Unable to get ID for instance of type {type}", value.GetType());
+                Logger.Error("Unable to get handle for instance of type {type}", value.GetType());
                 return false;
             }
             return true;

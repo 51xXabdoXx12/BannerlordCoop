@@ -16,6 +16,11 @@ namespace GameInterface.Services.Kingdoms.Data
     [ProtoInclude(104, typeof(MakePeaceKingdomDecisionData))]
     [ProtoInclude(105, typeof(SettlementClaimantDecisionData))]
     [ProtoInclude(106, typeof(SettlementClaimantPreliminaryDecisionData))]
+    [ProtoInclude(107, typeof(AcceptCallToWarAgreementDecisionData))]
+    [ProtoInclude(108, typeof(ProposeCallToWarAgreementDecisionData))]
+    [ProtoInclude(109, typeof(StartAllianceDecisionData))]
+    [ProtoInclude(110, typeof(TradeAgreementDecisionData))]
+    [ProtoInclude(111, typeof(RegisteredKingdomDecisionData))]
     public abstract class KingdomDecisionData
     {
         [ProtoMember(1)]

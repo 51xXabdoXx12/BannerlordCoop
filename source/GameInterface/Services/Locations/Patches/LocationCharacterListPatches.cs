@@ -3,8 +3,10 @@ using Common.Logging;
 using Common.Messaging;
 using Common.Util;
 using GameInterface.Policies;
+using GameInterface.Services.Heroes.Extensions;
 using GameInterface.Services.Locations.Messages;
 using HarmonyLib;
+using SandBox.Missions.MissionLogics.Towns;
 using Serilog;
 using System;
 using System.Collections.Generic;
@@ -12,14 +14,15 @@ using System.Linq;
 using TaleWorlds.CampaignSystem;
 using TaleWorlds.CampaignSystem.Encounters;
 using TaleWorlds.CampaignSystem.Settlements.Locations;
+using TaleWorlds.MountAndBlade;
 
 namespace GameInterface.Services.Locations.Patches;
 
 /// <summary>
 /// Patches for the methods mutating <see cref="Location"/>'s character list. The server broadcasts
-/// every mutation; clients are blocked from mutating hero entries (those are synced strictly) but
-/// keep mutating non-hero ambience locally, because the crowd-spawning behaviors are
-/// scene-dependent and can only run on the machine whose player is visiting.
+/// every mutation; clients are blocked from mutating server-owned hero entries but retain vanilla
+/// ownership of their own accompanying companions and non-hero ambience, because both lifecycles
+/// only run on the machine whose player is visiting.
 /// </summary>
 [HarmonyPatch(typeof(Location))]
 internal class LocationCharacterListPatches
@@ -35,12 +38,21 @@ internal class LocationCharacterListPatches
 
         if (ModInformation.IsClient)
         {
-            if (locationCharacter.Character.IsHero == false) return true;
+            if (locationCharacter.Character.IsHero == false ||
+                LocationCharacterGuardPatches.IsLocalPlayerPartyCharacter(locationCharacter)) return true;
 
             // Expected during normal client visits; the synced entry arrives from the server instead.
             Logger.Debug("Client add of hero {Hero} to location {Location} blocked",
                 locationCharacter.Character.StringId, __instance.StringId);
             return false;
+        }
+
+        // Players are represented inside interiors by the P2P mission layer, not the location roster.
+        // Keep the server's own roster intact (return true) but don't broadcast the add, so clients
+        // never spawn a frozen roster duplicate beside the P2P agent.
+        if (locationCharacter.Character.IsHero && locationCharacter.Character.HeroObject?.IsPlayerHero() == true)
+        {
+            return true;
         }
 
         MessageBroker.Instance.Publish(__instance,
@@ -58,7 +70,8 @@ internal class LocationCharacterListPatches
 
         if (ModInformation.IsClient)
         {
-            if (locationCharacter.Character.IsHero == false) return true;
+            if (locationCharacter.Character.IsHero == false ||
+                LocationCharacterGuardPatches.IsLocalPlayerPartyCharacter(locationCharacter)) return true;
 
             Logger.Debug("Client removal of hero {Hero} from location {Location} blocked",
                 locationCharacter.Character.StringId, __instance.StringId);
@@ -141,7 +154,7 @@ internal class LocationCharacterListPatches
 
     public static void AddLocationCharacter(Location location, LocationCharacter locationCharacter)
     {
-        GameLoopRunner.RunOnMainThread(() =>
+        GameThread.Run(() =>
         {
             using (new AllowedThread())
             {
@@ -158,6 +171,8 @@ internal class LocationCharacterListPatches
     /// </summary>
     internal static void AddEntry(Location location, LocationCharacter locationCharacter)
     {
+        if (IsLocalPrisonBreakLocation(location)) return;
+
         if (location._ownerComplex == null)
         {
             location._characterList ??= new List<LocationCharacter>();
@@ -174,7 +189,7 @@ internal class LocationCharacterListPatches
 
     public static void RemoveLocationCharacter(Location location, CharacterObject character)
     {
-        GameLoopRunner.RunOnMainThread(() =>
+        GameThread.Run(() =>
         {
             using (new AllowedThread())
             {
@@ -201,6 +216,8 @@ internal class LocationCharacterListPatches
     {
         SyncedLocationCharacters.Unregister(entry);
 
+        if (IsLocalPrisonBreakLocation(location)) return;
+
         if (location._ownerComplex == null ||
             (CampaignMission.Current != null && PlayerEncounter.LocationEncounter == null))
         {
@@ -213,7 +230,7 @@ internal class LocationCharacterListPatches
 
     public static void RemoveAllLocationCharacters(Location location)
     {
-        GameLoopRunner.RunOnMainThread(() =>
+        GameThread.Run(() =>
         {
             using (new AllowedThread())
             {
@@ -222,8 +239,16 @@ internal class LocationCharacterListPatches
                     SyncedLocationCharacters.Unregister(entry);
                 }
 
+                if (IsLocalPrisonBreakLocation(location)) return;
+
                 location.RemoveAllCharacters();
             }
         });
     }
+
+    // The prison break mission swaps in its own local prison roster, so server roster changes there would
+    // spawn the real prisoners at the entrance. The roster is rebuilt when the player next enters the settlement.
+    private static bool IsLocalPrisonBreakLocation(Location location) =>
+        CampaignMission.Current?.Location == location &&
+        Mission.Current?.GetMissionBehavior<PrisonBreakMissionController>() != null;
 }

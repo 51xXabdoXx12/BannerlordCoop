@@ -47,16 +47,20 @@ internal class PartyHealHandler : IHandler
         {
             if (!objectManager.TryGetObjectWithLogging<MobileParty>(player.MobilePartyId, out var mobileParty)) continue;
 
+            // Skip healing mobile parties that are in a MapEvent
+            if (mobileParty.MapEvent != null) continue;
+
             obj.What.PartyHealCampaignBehavior.TryHealOrWoundParty(mobileParty.Party, (float)CampaignTime.HoursInDay);
         }
     }
 
     private void Handle_PartyHealQuarterDailyTick(MessagePayload<PartyHealQuarterDailyTick> obj)
     {
-        if (!objectManager.TryGetIdWithLogging(obj.What.MobileParty, out var mobilePartyId)) return;
+        var mobileParty = obj.What.MobileParty;
 
-        if (obj.What.MobileParty?.IsPlayerParty() != true) return;
+        // Skip null and player parties. Player parties handled by HourlyTick
+        if (mobileParty == null || mobileParty.IsPlayerParty()) return;
 
-        obj.What.PartyHealCampaignBehavior.TryHealOrWoundParty(obj.What.MobileParty.Party, 4f);
+        obj.What.PartyHealCampaignBehavior.TryHealOrWoundParty(mobileParty.Party, 4f);
     }
 }

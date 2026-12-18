@@ -1,6 +1,5 @@
 ﻿using Common;
 using Common.Util;
-using GameInterface.Registry;
 using GameInterface.Registry.Auto;
 using GameInterface.Services.ObjectManager;
 using HarmonyLib;
@@ -38,7 +37,7 @@ internal class SettlementRegistry : AutoRegistryBase<Settlement>
 
     public override void OnClientCreated(Settlement obj, string id)
     {
-        GameLoopRunner.RunOnMainThread(() =>
+        GameThread.Run(() =>
         {
             using (new AllowedThread())
             {

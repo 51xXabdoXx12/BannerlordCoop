@@ -1,5 +1,5 @@
-﻿using HarmonyLib;
-using Common;
+﻿using Common;
+using HarmonyLib;
 using TaleWorlds.CampaignSystem.GameState;
 using TaleWorlds.Core;
 
@@ -14,8 +14,8 @@ namespace GameInterface.Services.UI.Patches
         {
             return gameState switch
             {
-                KingdomState => false,
-                QuestsState => false,
+                KingdomState => ModInformation.IsClient,
+                QuestsState => ModInformation.IsClient,
                 CharacterDeveloperState => ModInformation.IsClient,
                 PartyState => ModInformation.IsClient,
                 InventoryState => ModInformation.IsClient,

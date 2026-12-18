@@ -1,15 +1,14 @@
-﻿using HarmonyLib;
+﻿using GameInterface.Services.Heroes.Messages.Collections;
+using GameInterface.Utils;
+using HarmonyLib;
 using System.Collections.Generic;
-using System.Reflection.Emit;
 using System.Reflection;
+using System.Reflection.Emit;
 using TaleWorlds.CampaignSystem;
 using TaleWorlds.CampaignSystem.CampaignBehaviors;
-using TaleWorlds.CampaignSystem.ViewModelCollection.GameMenu.Recruitment;
-using TaleWorlds.CampaignSystem.Settlements;
-using GameInterface.Services.Heroes.Messages.Collections;
 using TaleWorlds.CampaignSystem.Party.PartyComponents;
 using TaleWorlds.CampaignSystem.Settlements.Workshops;
-using GameInterface.Utils;
+using TaleWorlds.CampaignSystem.ViewModelCollection.GameMenu.Recruitment;
 
 namespace GameInterface.Services.Heroes.Patches;
 
@@ -26,12 +25,13 @@ internal class HeroCollectionPatches : GenericPatches<HeroCollectionPatches, Her
         yield return AccessTools.Method(typeof(RecruitmentCampaignBehavior), nameof(RecruitmentCampaignBehavior.RecruitVolunteersFromNotable));
         yield return AccessTools.Method(typeof(RecruitmentCampaignBehavior), nameof(RecruitmentCampaignBehavior.UpdateVolunteersOfNotablesInSettlement));
         yield return AccessTools.Method(typeof(RecruitmentCampaignBehavior), nameof(RecruitmentCampaignBehavior.ApplyInternal));
+        // Garrison auto-recruitment takes volunteers from the town's and its villages' notables.
+        yield return AccessTools.Method(typeof(GarrisonRecruitmentCampaignBehavior), nameof(GarrisonRecruitmentCampaignBehavior.TickAutoRecruitmentGarrisonChange));
         // Carvans
         yield return AccessTools.Method(typeof(CaravanPartyComponent), nameof(CaravanPartyComponent.OnFinalize));
         yield return AccessTools.Method(typeof(CaravanPartyComponent), nameof(CaravanPartyComponent.OnInitialize));
-        // Alleys
-        yield return AccessTools.Method(typeof(Alley), nameof(Alley.AfterLoad));
-        yield return AccessTools.Method(typeof(Alley), nameof(Alley.SetOwner));
+        // Alleys: Hero.OwnedAlleys is maintained by replaying Alley.SetOwner on each client
+        // (see AlleyPatches / AlleyHandler), so it is not collection-synced here.
         //yield return AccessTools.Method(typeof(TroopRosterHandler), nameof(TroopRosterHandler.HandleOnRecruitmentDone));
     }
 
@@ -97,10 +97,6 @@ internal class HeroCollectionPatches : GenericPatches<HeroCollectionPatches, Her
     [HarmonyTranspiler]
     static IEnumerable<CodeInstruction> CaravanTranspiler(IEnumerable<CodeInstruction> instructions) 
         => ListPropertyChangeTranspiler<CaravanPartyComponent, CaravanListUpdated, CaravanListRemoved>(instructions, nameof(Hero.OwnedCaravans));
-
-    [HarmonyTranspiler]
-    static IEnumerable<CodeInstruction> AlleyTranspiler(IEnumerable<CodeInstruction> instructions)
-        => ListPropertyChangeTranspiler<Alley, AlleyListUpdated, AlleyListRemoved>(instructions, nameof(Hero.OwnedAlleys));
 
     [HarmonyTranspiler]
     static IEnumerable<CodeInstruction> WorkshopTranspiler(IEnumerable<CodeInstruction> instructions)

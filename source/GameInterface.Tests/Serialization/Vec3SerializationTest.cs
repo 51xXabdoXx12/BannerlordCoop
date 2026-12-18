@@ -1,39 +1,19 @@
 ﻿using Autofac;
+using Common.Serialization;
 using GameInterface.Serialization;
 using GameInterface.Serialization.External;
 using GameInterface.Tests.Bootstrap.Modules;
-using GameInterface.Tests.Bootstrap;
 using TaleWorlds.Library;
 using Xunit;
-using Common.Serialization;
 
 namespace GameInterface.Tests.Serialization.SerializerTests
 {
     public class Vec3SerializationTest
     {
-        IContainer container;
+        ILifetimeScope container;
         public Vec3SerializationTest()
         {
-            ContainerBuilder builder = new ContainerBuilder();
-
-            builder.RegisterModule<SerializationTestModule>();
-
-            container = builder.Build();
-        }
-
-        [Fact]
-        public void Vec3_Serialize()
-        {
-            Vec3 vec3 = new Vec3(1,2,3);
-
-            var factory = container.Resolve<IBinaryPackageFactory>();
-            Vec3BinaryPackage package = new Vec3BinaryPackage(vec3, factory);
-
-            package.Pack();
-
-            byte[] bytes = BinaryFormatterSerializer.Serialize(package);
-
-            Assert.NotEmpty(bytes);
+            container = SerializationTestContainer.BeginScope();
         }
 
         [Fact]
@@ -46,11 +26,11 @@ namespace GameInterface.Tests.Serialization.SerializerTests
 
             package.Pack();
 
-            byte[] bytes = BinaryFormatterSerializer.Serialize(package);
+            byte[] bytes = BinaryPackageSerializer.Serialize(package);
 
             Assert.NotEmpty(bytes);
 
-            object obj = BinaryFormatterSerializer.Deserialize(bytes);
+            object obj = BinaryPackageSerializer.Deserialize(bytes);
 
             Assert.IsType<Vec3BinaryPackage>(obj);
 

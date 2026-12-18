@@ -4,14 +4,14 @@ using ProtoBuf;
 namespace GameInterface.Services.PartyVisuals.Messages
 {
     [ProtoContract(SkipConstructor = true)]
-    internal record NetworkDestroyPartyVisual : ICommand
+    public record NetworkDestroyPartyVisual : ICommand
     {
         [ProtoMember(1)]
-        public string PartyVisualId { get; }
+        public uint MobilePartyHandle { get; }
 
-        public NetworkDestroyPartyVisual(string partyVisualId)
+        public NetworkDestroyPartyVisual(uint mobilePartyHandle)
         {
-            PartyVisualId = partyVisualId;
+            MobilePartyHandle = mobilePartyHandle;
         }
     }
 }

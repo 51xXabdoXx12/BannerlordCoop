@@ -3,7 +3,6 @@ using Common.Audit;
 using Common.Logging;
 using Common.Messaging;
 using Common.Network;
-using GameInterface.Registry.Auto;
 using GameInterface.Services.ObjectManager;
 using LiteNetLib;
 using Serilog;
@@ -28,14 +27,14 @@ internal class SettlementComponentAuditor : IAuditor
     private readonly IMessageBroker messageBroker;
     private readonly INetwork network;
     private readonly IObjectManager objectManager;
-    private readonly INetworkConfiguration configuration;
+    private readonly INetworkConfig configuration;
     private TaskCompletionSource<string> tcs;
 
     public SettlementComponentAuditor(
         IMessageBroker messageBroker,
         INetwork network,
         IObjectManager objectManager,
-        INetworkConfiguration configuration)
+        INetworkConfig configuration)
     {
         this.messageBroker = messageBroker;
         this.network = network;

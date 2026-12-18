@@ -6,7 +6,6 @@ using Common.Util;
 using GameInterface.Services.ObjectManager;
 using GameInterface.Services.Workshops.Messages;
 using Serilog;
-using TaleWorlds.CampaignSystem;
 using TaleWorlds.CampaignSystem.Settlements;
 using TaleWorlds.CampaignSystem.Settlements.Workshops;
 
@@ -48,16 +47,16 @@ namespace GameInterface.Services.Workshops.Handlers
         {
             var payload = obj.What.Data;
 
-            if (objectManager.TryGetObject(payload.SettlementId, out Settlement settlement) == false) {
+            if (objectManager.TryGetObject(payload.SettlementHandle, out Settlement settlement) == false) {
                 return;
             }
             
-            GameLoopRunner.RunOnMainThread(() =>
+            GameThread.Run(() =>
             {
                 using (new AllowedThread())
                 {
                     var Workshop = new Workshop(settlement, payload.Tag);
-                    objectManager.AddExisting(payload.WorkshopId, Workshop);
+                    objectManager.AddExisting(payload.WorkshopId, Workshop, payload.WorkshopHandle);
                 }
             });
         }

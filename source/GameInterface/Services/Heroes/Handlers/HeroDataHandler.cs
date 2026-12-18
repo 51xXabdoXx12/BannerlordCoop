@@ -1,27 +1,15 @@
-﻿using Common.Logging;
+﻿using Common;
 using Common.Messaging;
-using GameInterface.Services.Clans;
 using GameInterface.Services.Heroes.Messages;
 using GameInterface.Services.Heroes.Patches;
 using GameInterface.Services.ObjectManager;
-using GameInterface.Services.Template.Handlers;
-using GameInterface.Services.Template.Messages;
-using GameInterface.Services.Template.Patches;
 using SandBox.GauntletUI;
-using Serilog;
-using System;
-using System.Collections.Generic;
-using System.Text;
 using TaleWorlds.CampaignSystem;
-using TaleWorlds.Library;
-using TaleWorlds.Localization;
 using TaleWorlds.ScreenSystem;
 
 namespace GameInterface.Services.Heroes.Handlers;
 internal class HeroDataHandler : IHandler
 {
-    private static readonly ILogger Logger = LogManager.GetLogger<HeroDataHandler>();
-
     private readonly IMessageBroker messageBroker;
     private readonly IObjectManager objectManager;
 
@@ -43,22 +31,16 @@ internal class HeroDataHandler : IHandler
     {
         var data = payload.What.Data;
 
-        if (objectManager.TryGetObject<Hero>(data.HeroStringId, out var hero) == false)
+        GameThread.RunSafe(() =>
         {
-            Logger.Error("Unable to get {type} from id {stringId}", typeof(Hero), data.HeroStringId);
-            return;
-        }
+            if (!objectManager.TryGetObjectWithLogging<Hero>(data.HeroStringId, out var hero)) return;
 
-        var fullName = new TextObject(data.FullName);
-        var firstName = new TextObject(data.FirstName);
+            HeroDataPatches.SetNameOverride(hero, data.FullName, data.FirstName);
 
-        HeroDataPatches.SetNameOverride(hero, fullName, firstName);
-
-        InformationManager.DisplayMessage(new InformationMessage($"Changed hero name to {fullName}"));
-
-        if (ScreenManager.TopScreen is GauntletClanScreen clanScreen)
-        {
-            clanScreen._dataSource?.RefreshValues();
-        }
+            if (ScreenManager.TopScreen is GauntletClanScreen clanScreen)
+            {
+                clanScreen._dataSource?.RefreshValues();
+            }
+        });
     }
 }

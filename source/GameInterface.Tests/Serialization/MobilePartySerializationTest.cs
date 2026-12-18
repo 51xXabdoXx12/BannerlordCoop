@@ -7,13 +7,11 @@ using GameInterface.Services.ObjectManager;
 using GameInterface.Tests.Bootstrap;
 using GameInterface.Tests.Bootstrap.Modules;
 using GameInterface.Tests.Serialization.Helpers;
-using Newtonsoft.Json.Linq;
 using System.Collections.Generic;
 using System.Reflection;
 using System.Runtime.Serialization;
 using TaleWorlds.CampaignSystem;
 using TaleWorlds.CampaignSystem.Party;
-using TaleWorlds.Core;
 using TaleWorlds.ObjectSystem;
 using Xunit;
 using Xunit.Abstractions;
@@ -22,7 +20,7 @@ namespace GameInterface.Tests.Serialization.SerializerTests
 {
     public class MobilePartySerializationTest
     {
-        IContainer container;
+        ILifetimeScope container;
         ITestOutputHelper outputHelper;
         public MobilePartySerializationTest(ITestOutputHelper outputHelper)
         {
@@ -30,11 +28,7 @@ namespace GameInterface.Tests.Serialization.SerializerTests
 
             GameBootStrap.Initialize();
 
-            ContainerBuilder builder = new ContainerBuilder();
-
-            builder.RegisterModule<SerializationTestModule>();
-
-            container = builder.Build();
+            container = SerializationTestContainer.BeginScope();
         }
 
         private void EnsureAllMemberCoverage<T>(T obj, HashSet<string> excludes)
@@ -70,7 +64,7 @@ namespace GameInterface.Tests.Serialization.SerializerTests
 
             package.Pack();
 
-            byte[] bytes = BinaryFormatterSerializer.Serialize(package);
+            byte[] bytes = BinaryPackageSerializer.Serialize(package);
 
             Assert.NotEmpty(bytes);
         }
@@ -99,11 +93,11 @@ namespace GameInterface.Tests.Serialization.SerializerTests
 
             package.Pack();
 
-            byte[] bytes = BinaryFormatterSerializer.Serialize(package);
+            byte[] bytes = BinaryPackageSerializer.Serialize(package);
 
             Assert.NotEmpty(bytes);
 
-            object obj = BinaryFormatterSerializer.Deserialize(bytes);
+            object obj = BinaryPackageSerializer.Deserialize(bytes);
 
             Assert.IsType<MobilePartyBinaryPackage>(obj);
 
@@ -116,6 +110,7 @@ namespace GameInterface.Tests.Serialization.SerializerTests
             //Assert.True(mobilePartyObject.Name.Equals(newMobilePartyObject.Name));
             Assert.Equal(mobilePartyObject.Aggressiveness, newMobilePartyObject.Aggressiveness);
             Assert.Equal(mobilePartyObject.IsActive, newMobilePartyObject.IsActive);
+            Assert.Empty(newMobilePartyObject.Ships);
             Assert.Same(mobilePartyObject.EffectiveSurgeon, newMobilePartyObject.EffectiveSurgeon);
         }
     }

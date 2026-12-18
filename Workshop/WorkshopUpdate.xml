@@ -1,12 +1,12 @@
 <Tasks>
     <GetItem>
-        <ItemId Value="3039085192"/>
+        <ItemId Value="3770450698"/>
         <!-- Can be found in the URL of your workshop item -->
     </GetItem>
     <UpdateItem>
-        <ModuleFolder Value="E:\Mod Development\BannerlordCoop\mb2\Modules\Coop"/>
-        <!-- A direct path of your module -->   
-        <ChangeNotes Value="Another Bug Fix" />
+        <ModuleFolder Value="%BANNERLORD_DIR%\Modules\Coop"/>
+        <!-- publish.bat replaces %BANNERLORD_DIR% with the game install path; the tool itself can't expand it -->
+        <ChangeNotes Value="Release notes: https://github.com/Bannerlord-Coop-Team/BannerlordCoop/releases" />
         <!-- Insert patch notes -->
         <Tags> 
             <!-- You can use the following tags: -->
@@ -17,7 +17,8 @@
             <Tag Value="Partial Conversion" />
             <Tag Value="Native" />
             <Tag Value="Singleplayer" />
-            <Tag Value="v1.4.6" />
+            <Tag Value="v1.5.7" />
         </Tags>
+        <Image Value="C:\Users\PC\Downloads\steam_thumbnail (1).png"/>
     </UpdateItem>
 </Tasks>

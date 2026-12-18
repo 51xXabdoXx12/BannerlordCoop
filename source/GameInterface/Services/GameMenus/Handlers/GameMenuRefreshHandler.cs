@@ -11,7 +11,7 @@ namespace GameInterface.Services.GameMenus.Handlers;
 
 internal class GameMenuRefreshHandler : IHandler
 {
-    private static readonly ILogger logger = LogManager.GetLogger<GameMenuRefreshHandler>();
+    private static readonly ILogger Logger = LogManager.GetLogger<GameMenuRefreshHandler>();
 
     private readonly IMessageBroker messageBroker;
     private readonly IObjectManager objectManager;
@@ -33,8 +33,13 @@ internal class GameMenuRefreshHandler : IHandler
 
     private void Handle_RefreshGameMenu(MessagePayload<RefreshGameMenu> obj)
     {
-        if (!objectManager.TryGetObjectWithLogging<Hero>(obj.What.TargetHeroId, out var targetHero) || targetHero != Hero.MainHero) return;
+        var menuName = obj.What.MenuName;
 
-        GameMenu.SwitchToMenu(obj.What.MenuName);
+        GameThread.RunSafe(() =>
+        {
+            if (!objectManager.TryGetObjectWithLogging<Hero>(obj.What.TargetHeroId, out var targetHero) || targetHero != Hero.MainHero) return;
+
+            GameMenu.SwitchToMenu(menuName);
+        });
     }
 }

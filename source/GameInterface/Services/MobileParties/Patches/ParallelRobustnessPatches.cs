@@ -14,6 +14,23 @@ internal class ParallelRobustnessPatches
 {
     static ILogger Logger = LogManager.GetLogger<ParallelRobustnessPatches>();
 
+    // PartyMoveMode and MoveTargetParty are saved independently, so a save/reload can leave
+    // PartyMoveMode == Party with a MoveTargetParty that deserialized to null - the targeted party was
+    // removed and the pointer was never cleared (RemoveParty only clears it for parties whose
+    // TargetParty/AiBehaviorPartyBase matched the removed party, not ones that merely held it as a
+    // MoveTargetParty). GetTargetCampaignPosition then dereferences MoveTargetParty unguarded and throws
+    // every tick, so demote the stale mode to Hold and let the AI re-pick a behavior.
+    static void DemoteStaleMoveTargetParty(MobileParty mobileParty)
+    {
+        if (mobileParty.PartyMoveMode == MoveModeType.Party && mobileParty.MoveTargetParty == null)
+        {
+            // Expected after a save/reload (the two fields serialize independently) and self-healing, so
+            // a Debug breadcrumb is enough - not a Warning.
+            Logger.Debug("Resetting stale Party move mode for party {stringId}: MoveTargetParty is null",
+                mobileParty.StringId);
+            mobileParty.ResetNavigationToHold();
+        }
+    }
 
     [HarmonyPatch(nameof(CampaignTickCacheDataStore.ParallelCheckExitingSettlements))]
     [HarmonyPrefix]
@@ -88,6 +105,11 @@ internal class ParallelRobustnessPatches
     {
         for (int index = startInclusive; index < endExclusive; ++index)
         {
+            // ParallelInitializeCachedPartyVariables skips parties without a PartyBase, so the cache can have no party here
+            MobileParty mobileParty = __instance._cacheData[index].MobileParty;
+            if (mobileParty == null || !mobileParty.IsActive)
+                continue;
+
             MobileParty.CachedPartyVariables localVariables = __instance._cacheData[index].LocalVariables;
             if (localVariables.IsMoving)
             {
@@ -96,6 +118,12 @@ internal class ParallelRobustnessPatches
                 else
                     __instance._movingPartyIndices[Interlocked.Increment(ref __instance._currentFrameMovingPartyCount)] = index;
             }
+            // Transitioning parties have their own lists, otherwise an embark or disembark never finishes
+            else if (localVariables.IsArmyLeader && localVariables.IsTransitionInProgress)
+                __instance._transitioningArmyLeaderPartyIndices[Interlocked.Increment(ref __instance._currentFrameTransitioningArmyLeaderCount)] = index;
+            else if (!localVariables.IsArmyLeader && localVariables.IsTransitionInProgress && !localVariables.IsAttachedArmyMember)
+                __instance._transitioningPartyIndices[Interlocked.Increment(ref __instance._currentFrameTransitioningCount)] = index;
+            // Stationary army leaders stay on the stationary tick, which has the stale map event guard
             else
                 __instance._stationaryPartyIndices[Interlocked.Increment(ref __instance._currentFrameStationaryPartyCount)] = index;
         }
@@ -117,6 +145,8 @@ internal class ParallelRobustnessPatches
                 Logger.Error("{var} was null for {stringId}", nameof(MobileParty.Party), mobileParty.StringId);
                 continue;
             }
+
+            DemoteStaleMoveTargetParty(mobileParty);
 
             try
             {
@@ -156,6 +186,8 @@ internal class ParallelRobustnessPatches
                     mobileParty.StringId);
                 continue;
             }
+
+            DemoteStaleMoveTargetParty(mobileParty);
 
             try
             {

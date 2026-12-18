@@ -1,52 +1,27 @@
-using System;
-using System.Linq;
-using System.Reflection;
 using Autofac;
 using Common.Extensions;
+using Common.Serialization;
 using GameInterface.Serialization;
 using GameInterface.Serialization.External;
 using GameInterface.Services.ObjectManager;
 using GameInterface.Tests.Bootstrap;
 using GameInterface.Tests.Bootstrap.Modules;
+using System;
+using System.Linq;
+using System.Reflection;
 using TaleWorlds.Core;
 using Xunit;
-using Common.Serialization;
 
 namespace GameInterface.Tests.Serialization.SerializerTests
 {
     public class ArmorComponentSerializationTest
     {
-        IContainer container;
+        ILifetimeScope container;
         public ArmorComponentSerializationTest()
         {
             GameBootStrap.Initialize();
 
-            ContainerBuilder builder = new ContainerBuilder();
-
-            builder.RegisterModule<SerializationTestModule>();
-
-            container = builder.Build();
-        }
-
-        [Fact]
-        public void ArmorComponent_Serialize()
-        {
-            ItemObject itemObject = new ItemObject("Attached Item");
-            ArmorComponent ArmorComponent = new ArmorComponent(itemObject);
-
-            foreach(var property in typeof(ArmorComponent).GetProperties())
-            {
-                property.SetRandom(ArmorComponent);
-            }
-
-            var factory = container.Resolve<IBinaryPackageFactory>();
-            ArmorComponentBinaryPackage package = new ArmorComponentBinaryPackage(ArmorComponent, factory);
-
-            package.Pack();
-
-            byte[] bytes = BinaryFormatterSerializer.Serialize(package);
-
-            Assert.NotEmpty(bytes);
+            container = SerializationTestContainer.BeginScope();
         }
 
         [Fact]
@@ -69,11 +44,11 @@ namespace GameInterface.Tests.Serialization.SerializerTests
 
             package.Pack();
 
-            byte[] bytes = BinaryFormatterSerializer.Serialize(package);
+            byte[] bytes = BinaryPackageSerializer.Serialize(package);
 
             Assert.NotEmpty(bytes);
 
-            object obj = BinaryFormatterSerializer.Deserialize(bytes);
+            object obj = BinaryPackageSerializer.Deserialize(bytes);
 
             Assert.IsType<ArmorComponentBinaryPackage>(obj);
 

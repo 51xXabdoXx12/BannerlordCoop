@@ -4,6 +4,7 @@ using GameInterface.Services.Party.Messages;
 using HarmonyLib;
 using Helpers;
 using Serilog;
+using System;
 using TaleWorlds.CampaignSystem;
 using TaleWorlds.CampaignSystem.Party;
 using TaleWorlds.CampaignSystem.Roster;
@@ -16,15 +17,79 @@ namespace GameInterface.Services.Party.Patches;
 internal class PartyScreenHelperPatches
 {
     private static readonly ILogger Logger = LogManager.GetLogger<PartyScreenHelperPatches>();
+    [ThreadStatic]
+    private static bool _releasedAndTakenPrisonerActionsRequested;
+    [ThreadStatic]
+    private static Settlement _donationSettlement;
+    [ThreadStatic]
+    private static FlattenedTroopRoster _donatedPrisonersRoster;
+
+    internal static void ResetReleasedAndTakenPrisonerActionsRequest()
+        => _releasedAndTakenPrisonerActionsRequested = false;
+
+    internal static bool ConsumeReleasedAndTakenPrisonerActionsRequest()
+    {
+        var requested = _releasedAndTakenPrisonerActionsRequested;
+        _releasedAndTakenPrisonerActionsRequested = false;
+        return requested;
+    }
+
+    internal static void ResetPrisonerDonationRequest()
+    {
+        _donationSettlement = null;
+        _donatedPrisonersRoster = null;
+    }
+
+    internal static bool ConsumePrisonerDonationRequest(
+        out Settlement settlement,
+        out FlattenedTroopRoster donatedPrisonersRoster)
+    {
+        settlement = _donationSettlement;
+        donatedPrisonersRoster = _donatedPrisonersRoster;
+        ResetPrisonerDonationRequest();
+        return settlement != null && donatedPrisonersRoster != null;
+    }
+
+    [HarmonyPatch(nameof(PartyScreenHelper.OpenScreenAsCreateClanPartyForHeroPartyScreenClosed))]
+    [HarmonyPrefix]
+    public static bool OpenScreenAsCreateClanPartyForHeroPartyScreenClosedPrefix(PartyBase leftOwnerParty, TroopRoster leftMemberRoster, TroopRoster leftPrisonRoster, PartyBase rightOwnerParty, TroopRoster rightMemberRoster, TroopRoster rightPrisonRoster, bool fromCancel)
+    {
+        if (!fromCancel)
+        {
+            Hero newLeaderHero = null;
+            for (int i = 0; i < leftMemberRoster.data.Length; i++)
+            {
+                CharacterObject character = leftMemberRoster.data[i].Character;
+                if (character != null && character.IsHero)
+                {
+                    newLeaderHero = leftMemberRoster.data[i].Character.HeroObject;
+                }
+            }
+            var message = new NewClanPartyScreenClosed(
+                Hero.MainHero,
+                newLeaderHero,
+                leftMemberRoster,
+                leftPrisonRoster
+            );
+            
+            MessageBroker.Instance.Publish(null, message);
+        }
+
+        return false;
+    }
 
     [HarmonyPatch(nameof(PartyScreenHelper.SellPrisonersDoneHandler))]
     [HarmonyPrefix]
     public static bool SellPrisonersDoneHandlerPrefix(ref bool __result, TroopRoster leftPrisonRoster)
     {
+        __result = true;
+
+        // Nothing is sold when no prisoners were left on the sale side.
+        if (leftPrisonRoster == null || leftPrisonRoster.TotalManCount <= 0)
+            return false;
+
         var message = new PrisonersSold(MobileParty.MainParty.Party, leftPrisonRoster);
         MessageBroker.Instance.Publish(null, message);
-
-        __result = true;
         return false;
     }
 
@@ -33,6 +98,14 @@ internal class PartyScreenHelperPatches
     public static bool DonateGarrisonDoneHandlerPrefix(ref bool __result, TroopRoster leftMemberRoster)
     {
         Settlement currentSettlement = Hero.MainHero.CurrentSettlement;
+
+        // The party already left the town, so no garrison takes the troops and a Done would lose them
+        if (currentSettlement == null && leftMemberRoster.Count > 0)
+        {
+            Logger.Warning("Ignoring a garrison donation Done because the main party is no longer in a settlement");
+            __result = false;
+            return false;
+        }
 
         var message = new GarrisonDonated(currentSettlement, leftMemberRoster);
         MessageBroker.Instance.Publish(null, message);
@@ -47,10 +120,8 @@ internal class PartyScreenHelperPatches
     {
         if (!rightSideTransferredPrisonerRoster.IsEmpty<FlattenedTroopRosterElement>())
         {
-            Settlement currentSettlement = Hero.MainHero.CurrentSettlement;
-
-            var message = new PrisonersDonated(rightSideTransferredPrisonerRoster, currentSettlement, rightParty);
-            MessageBroker.Instance.Publish(null, message);
+            _donationSettlement = Hero.MainHero.CurrentSettlement;
+            _donatedPrisonersRoster = rightSideTransferredPrisonerRoster;
         }
 
         __result = true;
@@ -74,9 +145,16 @@ internal class PartyScreenHelperPatches
     [HarmonyPrefix]
     public static bool HandleReleasedAndTakenPrisonersPrefix(FlattenedTroopRoster takenPrisonerRoster, FlattenedTroopRoster releasedPrisonerRoster)
     {
-        var message = new PrisonersReleasedAndTaken(releasedPrisonerRoster, takenPrisonerRoster);
-        MessageBroker.Instance.Publish(null, message);
-
+        // PartyDoneLogicAttempted carries both histories with the authoritative roster deltas. The server
+        // applies those deltas first, then runs the vanilla release/take side effects. Sending a second command
+        // here made the semantic action mutate the roster before the same PartyDone delta was applied.
+        // Vanilla DefaultDoneHandler calls this unconditionally, so only flag actual moves;
+        // otherwise every loot Done (e.g. force volunteers) looks like a prisoner action.
+        if ((takenPrisonerRoster != null && !takenPrisonerRoster.IsEmpty<FlattenedTroopRosterElement>()) ||
+            (releasedPrisonerRoster != null && !releasedPrisonerRoster.IsEmpty<FlattenedTroopRosterElement>()))
+        {
+            _releasedAndTakenPrisonerActionsRequested = true;
+        }
         return false;
     }
 }

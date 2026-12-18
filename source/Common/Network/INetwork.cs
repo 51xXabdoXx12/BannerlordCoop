@@ -10,7 +10,7 @@ namespace Common.Network;
 /// </summary>
 public interface INetwork : IDisposable
 {
-    INetworkConfiguration Configuration { get; }
+    INetworkConfig Config { get; }
 
     void Send(NetPeer netPeer, IPacket packet);
     void SendImmediate(NetPeer netPeer, IPacket packet);
@@ -20,5 +20,7 @@ public interface INetwork : IDisposable
     void SendImmediate(NetPeer netPeer, IMessage message);
     void SendAll(IMessage message);
     void SendAllBut(NetPeer excludedPeer, IMessage message);
+    /// <summary>Flushes buffered message aggregates to their peers.</summary>
+    void FlushPendingMessages();
     void Start();
 }

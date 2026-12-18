@@ -1,31 +1,27 @@
 ﻿using Autofac;
+using Common.Serialization;
 using GameInterface.Serialization;
 using GameInterface.Serialization.External;
+using GameInterface.Services.ItemObjects;
 using GameInterface.Services.ObjectManager;
 using GameInterface.Tests.Bootstrap;
 using GameInterface.Tests.Bootstrap.Modules;
 using System.Runtime.Serialization;
 using TaleWorlds.Core;
 using TaleWorlds.Library;
-using TaleWorlds.ObjectSystem;
 using Xunit;
 using static TaleWorlds.Core.WeaponComponentData;
-using Common.Serialization;
 
 namespace GameInterface.Tests.Serialization.SerializerTests
 {
     public class ItemObjectSerializationTest
     {
-        IContainer container;
+        ILifetimeScope container;
         public ItemObjectSerializationTest()
         {
             GameBootStrap.Initialize();
 
-            ContainerBuilder builder = new ContainerBuilder();
-
-            builder.RegisterModule<SerializationTestModule>();
-
-            container = builder.Build();
+            container = SerializationTestContainer.BeginScope();
         }
 
         [Fact]
@@ -38,7 +34,7 @@ namespace GameInterface.Tests.Serialization.SerializerTests
 
             package.Pack();
 
-            byte[] bytes = BinaryFormatterSerializer.Serialize(package);
+            byte[] bytes = BinaryPackageSerializer.Serialize(package);
 
             Assert.NotEmpty(bytes);
         }
@@ -55,11 +51,11 @@ namespace GameInterface.Tests.Serialization.SerializerTests
 
             var factory = container.Resolve<IBinaryPackageFactory>();
 
-            byte[] bytes = BinaryFormatterSerializer.Serialize(factory.GetBinaryPackage(itemObject));
+            byte[] bytes = BinaryPackageSerializer.Serialize(factory.GetBinaryPackage(itemObject));
 
             Assert.NotEmpty(bytes);
 
-            object obj = BinaryFormatterSerializer.Deserialize(bytes);
+            object obj = BinaryPackageSerializer.Deserialize(bytes);
 
             Assert.IsType<ItemObjectBinaryPackage>(obj);
 
@@ -75,32 +71,68 @@ namespace GameInterface.Tests.Serialization.SerializerTests
         }
 
         [Fact]
-        public void ItemObject_StringId_Serialization()
+        public void ItemObject_GameListItem_UnpacksReceiversOwnInstance()
         {
             var objectManager = container.Resolve<IObjectManager>();
-            ItemObject itemObject = new ItemObject("My Item");
+            ItemObject itemObject = new ItemObject("My Listed Item");
 
-            objectManager.AddExisting(itemObject.StringId, itemObject);
+            // In the game's item list and held under the id ItemObjectRegistry.RegisterAllObjects gives it
+            container.Resolve<FakeGameItemList>().Add(itemObject);
+            Assert.True(objectManager.AddExisting(ItemObjectRegistry.IdPrefix + itemObject.StringId, itemObject));
 
             var factory = container.Resolve<IBinaryPackageFactory>();
-            ItemObjectBinaryPackage package = new ItemObjectBinaryPackage(itemObject, factory);
+            byte[] bytes = BinaryPackageSerializer.Serialize(factory.GetBinaryPackage(itemObject));
 
-            package.Pack();
+            ItemObjectBinaryPackage returnedPackage = BinaryPackageSerializer.Deserialize<ItemObjectBinaryPackage>(bytes);
 
-            byte[] bytes = BinaryFormatterSerializer.Serialize(package);
+            var deserializeFactory = container.Resolve<IBinaryPackageFactory>();
+            Assert.Same(itemObject, returnedPackage.Unpack<ItemObject>(deserializeFactory));
+        }
 
-            Assert.NotEmpty(bytes);
+        [Fact]
+        public void ItemObject_GameListItem_MissingOnReceiver_UnpacksNull()
+        {
+            var objectManager = container.Resolve<IObjectManager>();
+            ItemObject itemObject = new ItemObject("My Missing Listed Item");
 
-            object obj = BinaryFormatterSerializer.Deserialize(bytes);
+            container.Resolve<FakeGameItemList>().Add(itemObject);
+            Assert.True(objectManager.AddExisting(ItemObjectRegistry.IdPrefix + itemObject.StringId, itemObject));
 
-            Assert.IsType<ItemObjectBinaryPackage>(obj);
+            var factory = container.Resolve<IBinaryPackageFactory>();
+            byte[] bytes = BinaryPackageSerializer.Serialize(factory.GetBinaryPackage(itemObject));
 
-            ItemObjectBinaryPackage returnedPackage = (ItemObjectBinaryPackage)obj;
+            Assert.True(objectManager.Remove(itemObject));
+
+            ItemObjectBinaryPackage returnedPackage = BinaryPackageSerializer.Deserialize<ItemObjectBinaryPackage>(bytes);
+
+            var deserializeFactory = container.Resolve<IBinaryPackageFactory>();
+            Assert.Null(returnedPackage.Unpack<ItemObject>(deserializeFactory));
+        }
+
+        [Fact]
+        public void ItemObject_SameIdAsListedItem_MissingOnReceiver_UnpacksFieldCopy()
+        {
+            var objectManager = container.Resolve<IObjectManager>();
+            // The game's list holds a different object with this StringId, so this one is not on every peer
+            ItemObject listedItem = new ItemObject("same_id_item_2131");
+            ItemObject itemObject = new ItemObject("same_id_item_2131") { Value = 2131 };
+
+            container.Resolve<FakeGameItemList>().Add(listedItem);
+            Assert.True(objectManager.AddExisting(ItemObjectRegistry.IdPrefix + itemObject.StringId, itemObject));
+
+            var factory = container.Resolve<IBinaryPackageFactory>();
+            byte[] bytes = BinaryPackageSerializer.Serialize(factory.GetBinaryPackage(itemObject));
+
+            Assert.True(objectManager.Remove(itemObject));
+
+            ItemObjectBinaryPackage returnedPackage = BinaryPackageSerializer.Deserialize<ItemObjectBinaryPackage>(bytes);
 
             var deserializeFactory = container.Resolve<IBinaryPackageFactory>();
             ItemObject newItemObject = returnedPackage.Unpack<ItemObject>(deserializeFactory);
 
-            Assert.Same(itemObject, newItemObject);
+            Assert.NotNull(newItemObject);
+            Assert.NotSame(itemObject, newItemObject);
+            Assert.Equal(2131, newItemObject.Value);
         }
     }
 }

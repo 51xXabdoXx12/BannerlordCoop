@@ -1,63 +1,27 @@
 ﻿using Autofac;
+using Common.Serialization;
 using GameInterface.Serialization;
 using GameInterface.Serialization.External;
 using GameInterface.Services.ObjectManager;
 using GameInterface.Tests.Bootstrap;
 using GameInterface.Tests.Bootstrap.Modules;
 using System.Collections.Generic;
-using System.Reflection;
 using System.Runtime.Serialization;
 using TaleWorlds.CampaignSystem;
-using TaleWorlds.CampaignSystem.Party.PartyComponents;
 using TaleWorlds.CampaignSystem.Settlements;
 using TaleWorlds.Localization;
-using TaleWorlds.ObjectSystem;
 using Xunit;
-using Common.Serialization;
 
 namespace GameInterface.Tests.Serialization.SerializerTests
 {
     public class AlleySerializationTest
     {
-        IContainer container;
+        ILifetimeScope container;
         public AlleySerializationTest()
         {
             GameBootStrap.Initialize();
 
-            ContainerBuilder builder = new ContainerBuilder();
-
-            builder.RegisterModule<SerializationTestModule>();
-
-            container = builder.Build();
-        }
-
-        [Fact]
-        public void Alley_Serialize()
-        {
-            Alley alley = (Alley)FormatterServices.GetUninitializedObject(typeof(Alley));
-            Settlement settlement = (Settlement)FormatterServices.GetUninitializedObject(typeof(Settlement));
-            settlement.StringId = "My Settlement";
-
-            container.Resolve<IObjectManager>().AddNewObject(settlement, out var _);
-            container.Resolve<IObjectManager>().AddNewObject(alley, out var _);
-
-            alley._settlement = settlement;
-
-            List<Alley> alleys = new List<Alley>
-            {
-                alley,
-            };
-
-            settlement.Alleys = alleys;
-
-            var factory = container.Resolve<IBinaryPackageFactory>();
-            AlleyBinaryPackage package = new AlleyBinaryPackage(alley, factory);
-
-            package.Pack();
-
-            byte[] bytes = BinaryFormatterSerializer.Serialize(package);
-
-            Assert.NotEmpty(bytes);
+            container = SerializationTestContainer.BeginScope();
         }
 
 
@@ -101,11 +65,11 @@ namespace GameInterface.Tests.Serialization.SerializerTests
 
             package.Pack();
 
-            byte[] bytes = BinaryFormatterSerializer.Serialize(package);
+            byte[] bytes = BinaryPackageSerializer.Serialize(package);
 
             Assert.NotEmpty(bytes);
 
-            object obj = BinaryFormatterSerializer.Deserialize(bytes);
+            object obj = BinaryPackageSerializer.Deserialize(bytes);
 
             Assert.IsType<AlleyBinaryPackage>(obj);
 

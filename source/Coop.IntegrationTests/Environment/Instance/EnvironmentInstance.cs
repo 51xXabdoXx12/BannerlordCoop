@@ -5,15 +5,12 @@ using Common.PacketHandlers;
 using Common.Serialization;
 using Common.Tests.Utils;
 using Common.Util;
-using Coop.Core;
+using Coop.IntegrationTests.Environment;
 using Coop.IntegrationTests.Environment.Mock;
 using GameInterface.Services.ObjectManager;
 using HarmonyLib;
 using LiteNetLib;
-using Microsoft.VisualStudio.TestPlatform.CommunicationUtilities;
-using System.Net.Sockets;
 using System.Reflection;
-using TaleWorlds.CampaignSystem;
 
 namespace Coop.IntegrationTests.Environment.Instance;
 
@@ -32,21 +29,21 @@ public abstract class EnvironmentInstance
     /// </summary>
     public MessageCollection NetworkSentMessages => mockNetwork.NetworkSentMessages;
 
-    public IContainer Container => containerProvider.GetContainer();
+    public ILifetimeScope Container => container;
     public IObjectManager ObjectManager => Container.Resolve<IObjectManager>();
 
     private readonly TestMessageBroker messageBroker;
     private readonly MockNetworkBase mockNetwork;
-    private readonly IContainerProvider containerProvider;
+    private readonly ILifetimeScope container;
 
     public EnvironmentInstance(
         TestMessageBroker messageBroker,
         MockNetworkBase mockNetwork,
-        IContainerProvider containerProvider)
+        ILifetimeScope container)
     {
         this.messageBroker = messageBroker;
         this.mockNetwork = mockNetwork;
-        this.containerProvider = containerProvider;
+        this.container = container;
     }
 
     /// <summary>
@@ -107,6 +104,22 @@ public abstract class EnvironmentInstance
     }
 
     /// <summary>
+    /// Subscribes to this instance's message broker, keeping the subscription delegate strongly referenced
+    /// for the lifetime of the instance. The broker (like the production <see cref="MessageBroker"/>) stores
+    /// subscriptions as <see cref="WeakDelegate"/>s — only the delegate's target is referenced, and only
+    /// weakly — so a bare lambda subscription's closure has no other owner and the first GC silently stops
+    /// delivery (a flaky, assertion-empty test failure). Production handlers stay alive via the DI container;
+    /// test lambdas must be pinned here instead of subscribing directly on the resolved broker.
+    /// </summary>
+    public void Subscribe<T>(Action<MessagePayload<T>> handler) where T : IMessage
+    {
+        pinnedSubscriptions.Add(handler);
+        Resolve<IMessageBroker>().Subscribe(handler);
+    }
+
+    private readonly List<object> pinnedSubscriptions = new();
+
+    /// <summary>
     /// Creates an uninitialized object that is registered with the object manager
     /// </summary>
     /// <typeparam name="T">Type to create</typeparam>
@@ -115,9 +128,14 @@ public abstract class EnvironmentInstance
     public T CreateRegisteredObject<T>(string stringId) where T : class
     {
         var obj = ObjectHelper.SkipConstructor<T>();
+        var handle = Resolve<TestNetworkRouter>().GetOrCreateFixtureHandle(stringId);
 
-        var objectManager = Resolve<IObjectManager>();
-        objectManager.AddExisting(stringId, obj);
+        Call(() =>
+        {
+            var objectManager = Resolve<IObjectManager>();
+            if (!objectManager.AddExisting(stringId, obj, handle))
+                throw new InvalidOperationException($"Unable to register {stringId} for {typeof(T)}");
+        });
 
         return obj;
     }

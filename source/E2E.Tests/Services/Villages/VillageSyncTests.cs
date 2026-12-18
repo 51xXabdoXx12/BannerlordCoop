@@ -1,11 +1,8 @@
 ﻿using E2E.Tests.Util;
-using Microsoft.Win32;
 using TaleWorlds.CampaignSystem;
 using TaleWorlds.CampaignSystem.Party;
 using TaleWorlds.CampaignSystem.Party.PartyComponents;
 using TaleWorlds.CampaignSystem.Settlements;
-using TaleWorlds.CampaignSystem.Settlements.Buildings;
-using TaleWorlds.CampaignSystem.Settlements.Workshops;
 using Xunit.Abstractions;
 
 namespace E2E.Tests.Services.Villages;
@@ -25,7 +22,7 @@ public class VillageSyncTests : SyncTestBase
     }
 
     [Fact]
-    public void Server_Village_Fields()
+    public void Server_Village_FieldsAndProperties()
     {
         Server.ObjectManager.TryGetObject(villageId, out Village village);
 
@@ -36,12 +33,6 @@ public class VillageSyncTests : SyncTestBase
         //TestEnvironment.AssertReferenceField<Village, PartyBase>(nameof(Village._owner)); // Failed to find intercept for _owner
         TestEnvironment.AssertReferenceField<Village, Settlement>(nameof(Village._bound));
         TestEnvironment.AssertReferenceField<Village, Settlement>(nameof(Village._tradeBound));
-    }
-
-    [Fact]
-    public void Server_Village_Properties()
-    {
-        Server.ObjectManager.TryGetObject(villageId, out Village village);
 
         TestEnvironment.AssertProperty<Village, float>(nameof(Village.Hearth), 650f);
         TestEnvironment.AssertProperty<Village, float>(nameof(Village.LastDemandSatisfiedTime), 30, defaultValue: village.LastDemandSatisfiedTime);

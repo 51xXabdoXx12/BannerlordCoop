@@ -1,16 +1,15 @@
 ﻿using Common;
 using Common.Logging;
 using Common.Messaging;
-using Common.Util;
 using GameInterface.Policies;
 using GameInterface.Services.ObjectManager;
+using GameInterface.Services.Workshops.Data;
+using GameInterface.Services.Workshops.Messages;
 using HarmonyLib;
 using Serilog;
 using System;
-using TaleWorlds.CampaignSystem.Settlements.Workshops;
 using TaleWorlds.CampaignSystem.Settlements;
-using GameInterface.Services.Workshops.Data;
-using GameInterface.Services.Workshops.Messages;
+using TaleWorlds.CampaignSystem.Settlements.Workshops;
 
 namespace GameInterface.Services.Workshops.Patches;
 
@@ -43,8 +42,15 @@ internal class WorkshopLifetimePatches
             objectManager.AddNewObject(__instance, out var newWorkshopId);
 
             objectManager.TryGetId(settlement, out string settlementId);
+            if (!objectManager.TryGetHandleWithLogging(__instance, out var workshopHandle) ||
+                !objectManager.TryGetHandleWithLogging(settlement, out var settlementHandle)) return true;
 
-            var data = new WorkshopCreatedData(newWorkshopId, settlementId, tag);
+            var data = new WorkshopCreatedData(
+                newWorkshopId,
+                settlementId,
+                tag,
+                workshopHandle,
+                settlementHandle);
             var message = new WorkshopCreated(data);
 
             MessageBroker.Instance.Publish(null, message);

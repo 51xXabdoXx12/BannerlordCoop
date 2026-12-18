@@ -1,4 +1,5 @@
-﻿using Common.Logging;
+﻿using Common;
+using Common.Logging;
 using Common.Messaging;
 using Common.Network;
 using GameInterface.Services.ObjectManager;
@@ -11,7 +12,7 @@ namespace GameInterface.Services.Party.Handlers;
 
 internal class ExecuteTroopHandler : IHandler
 {
-    private static readonly ILogger logger = LogManager.GetLogger<ExecuteTroopHandler>();
+    private static readonly ILogger Logger = LogManager.GetLogger<ExecuteTroopHandler>();
 
     private readonly IMessageBroker messageBroker;
     private readonly IObjectManager objectManager;
@@ -27,29 +28,39 @@ internal class ExecuteTroopHandler : IHandler
         this.network = network;
 
         messageBroker.Subscribe<HeroExecuted>(Handle_HeroExecuted);
-        messageBroker.Subscribe<ExecuteHero>(Handle_ExecuteHero);
+        messageBroker.Subscribe<NetworkExecuteHero>(Handle_NetworkExecuteHero);
     }
 
     public void Dispose()
     {
         messageBroker.Unsubscribe<HeroExecuted>(Handle_HeroExecuted);
-        messageBroker.Unsubscribe<ExecuteHero>(Handle_ExecuteHero);
+        messageBroker.Unsubscribe<NetworkExecuteHero>(Handle_NetworkExecuteHero);
     }
 
     private void Handle_HeroExecuted(MessagePayload<HeroExecuted> obj)
     {
-        if (!objectManager.TryGetIdWithLogging(obj.What.ExecutedHero, out var executedHeroId)) return;
-        if (!objectManager.TryGetIdWithLogging(obj.What.Executor, out var executorId)) return;
+        var data = obj.What;
 
-        var message = new ExecuteHero(executedHeroId, executorId);
-        network.SendAll(message);
+        GameThread.RunSafe(() =>
+        {
+            if (!objectManager.TryGetIdWithLogging(obj.What.ExecutedHero, out var executedHeroId)) return;
+            if (!objectManager.TryGetIdWithLogging(obj.What.Executor, out var executorId)) return;
+
+            var message = new NetworkExecuteHero(executedHeroId, executorId, data.Detail, data.IsForced);
+            network.SendAll(message);
+        });
     }
 
-    private void Handle_ExecuteHero(MessagePayload<ExecuteHero> obj)
+    private void Handle_NetworkExecuteHero(MessagePayload<NetworkExecuteHero> obj)
     {
-        if (!objectManager.TryGetObjectWithLogging<Hero>(obj.What.ExecutedHeroId, out var executedHero)) return;
-        if (!objectManager.TryGetObjectWithLogging<Hero>(obj.What.ExecutorId, out var executor)) return;
+        var data = obj.What;
 
-        KillCharacterAction.ApplyByExecution(executedHero, executor, true, false);
+        GameThread.RunSafe(() =>
+        {
+            if (!objectManager.TryGetObjectWithLogging<Hero>(obj.What.ExecutedHeroId, out var executedHero)) return;
+            if (!objectManager.TryGetObjectWithLogging<Hero>(obj.What.ExecutorId, out var executorHero)) return;
+
+            KillCharacterAction.ApplyInternal(executedHero, executorHero, data.Detail, true, data.IsForced);
+        });
     }
 }

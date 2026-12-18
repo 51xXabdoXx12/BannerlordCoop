@@ -1,25 +1,21 @@
 ﻿using Autofac;
+using Common.Serialization;
 using GameInterface.Serialization;
 using GameInterface.Tests.Bootstrap.Modules;
 using Xunit;
-using Common.Serialization;
 
 namespace GameInterface.Tests.Serialization.SerializerTests.ProofOfConcept
 {
     public class GenericSerializationTests
     {
-        IContainer container;
+        ILifetimeScope container;
         public GenericSerializationTests()
         {
-            ContainerBuilder builder = new ContainerBuilder();
-
-            builder.RegisterModule<SerializationTestModule>();
-
-            container = builder.Build();
+            container = SerializationTestContainer.BeginScope();
         }
 
         [Fact]
-        public void CircularReference_Full_Serialization()
+        public void CustomPackageOutsideProductionAssembly_IsRejected()
         {
             TestClassA testClassA = new TestClassA();
 
@@ -29,16 +25,8 @@ namespace GameInterface.Tests.Serialization.SerializerTests.ProofOfConcept
 
             package.Pack();
 
-            byte[] bytes = BinaryFormatterSerializer.Serialize(package);
-
-            Assert.NotEmpty(bytes);
-
-            ClassABinaryPackage deserialized = BinaryFormatterSerializer.Deserialize<ClassABinaryPackage>(bytes);
-
-            var deserializeFactory = container.Resolve<IBinaryPackageFactory>();
-            TestClassA classA = deserialized.Unpack<TestClassA>(deserializeFactory);
-
-            Assert.Same(classA, classA.testClassB.testClassA);
+            Assert.Throws<System.Runtime.Serialization.SerializationException>(() =>
+                BinaryPackageSerializer.Serialize(package));
         }
     }
 }

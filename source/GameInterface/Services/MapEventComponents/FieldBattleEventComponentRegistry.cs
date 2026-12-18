@@ -1,13 +1,10 @@
-﻿using GameInterface.Registry;
-using GameInterface.Registry.Auto;
+﻿using GameInterface.Registry.Auto;
 using GameInterface.Services.ObjectManager;
 using HarmonyLib;
 using Serilog;
 using System;
 using System.Collections.Generic;
 using System.Reflection;
-using System.Text;
-using TaleWorlds.CampaignSystem;
 using TaleWorlds.CampaignSystem.MapEvents;
 
 namespace GameInterface.Services.FieldBattleEventComponents;
@@ -29,6 +26,9 @@ internal class FieldBattleEventComponentRegistry : AutoRegistryBase<FieldBattleE
 
     public override void OnClientCreated(FieldBattleEventComponent obj, string id)
     {
+        // A client replica skips the constructor, so its party position caches start null.
+        // OnAfterLoad recreates them, as it does for a component loaded from a save.
+        obj.OnAfterLoad();
     }
 
     public override void OnClientDestroyed(FieldBattleEventComponent obj, string id)

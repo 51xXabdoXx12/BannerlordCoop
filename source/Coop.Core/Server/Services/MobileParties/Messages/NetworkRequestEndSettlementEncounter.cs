@@ -1,4 +1,5 @@
 ﻿using Common.Messaging;
+using GameInterface.Services.MobileParties.Messages.Behavior;
 using ProtoBuf;
 
 namespace Coop.Core.Server.Services.MobileParties.Messages;
@@ -10,10 +11,14 @@ namespace Coop.Core.Server.Services.MobileParties.Messages;
 internal readonly struct NetworkRequestEndSettlementEncounter : ICommand
 {
     [ProtoMember(1)]
-    public string PartyId { get; }
+    public uint PartyId { get; }
 
-    public NetworkRequestEndSettlementEncounter(string partyId)
+    [ProtoMember(2)]
+    public SettlementLeaveType LeaveType { get; }
+
+    public NetworkRequestEndSettlementEncounter(uint partyId, SettlementLeaveType leaveType = SettlementLeaveType.Leave)
     {
         PartyId = partyId;
+        LeaveType = leaveType;
     }
 }

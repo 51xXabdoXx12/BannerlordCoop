@@ -1,6 +1,5 @@
-﻿using Autofac;
-using GameInterface.Services.ObjectManager;
-using System;
+﻿using Common.Commands;
+using GameInterface.Utils.Commands;
 using System.Collections.Generic;
 using System.Text;
 using TaleWorlds.Core;
@@ -10,53 +9,61 @@ namespace GameInterface.Services.ItemObjects.Commands
 {
     internal class ItemObjectCommands
     {
-        private static bool TryGetObjectManager(out IObjectManager objectManager)
-        {
-            objectManager = null;
-            if (ContainerProvider.TryGetContainer(out var container) == false) return false;
+        private static CoopCommandResult Succeeded(string output) =>
+            new CoopCommandResult(true, output);
 
-            return container.TryResolve(out objectManager);
-        }
+        private static CoopCommandResult Failed(string output) =>
+            new CoopCommandResult(false, output, "command_failed");
 
         /// <summary>
-        /// View select properties of an item object retrieved by string id
+        /// View select properties of an item object retrieved by name or id
         /// </summary>
-        [CommandLineArgumentFunction("data", "coop.debug.itemobject")]
-        public static string ViewCraftedItemData(List<string> strings)
+        public sealed class ItemObjectDataCoopCommand : ICoopCommand
         {
-            if (strings.Count == 0)
+            private readonly ICommandObjectResolver resolver;
+
+            public ItemObjectDataCoopCommand(ICommandObjectResolver resolver)
             {
-                return "Hero name argument required.";
+                this.resolver = resolver;
             }
 
-            if (TryGetObjectManager(out var objectManager) == false)
+            public string Prefix => "coop.debug.item_object";
+
+            public string Name => "data";
+
+            public string Description => "Reports data.";
+
+            public CoopCommandSide Side => CoopCommandSide.Both;
+
+            public IExpectedArgs[] ExpectedArgs { get; } = new IExpectedArgs[]
             {
-                return "Unable to resolve ObjectManager.";
-            }
+                new ExpectedArgs("item_id", "Item name or id; quote names with spaces.", isRequired: true),
+            };
 
-            string itemId = strings[0];
-
-            StringBuilder stringBuilder = new StringBuilder();
-
-            if (!objectManager.TryGetObject(itemId, out ItemObject itemObject))
+            public CoopCommandResult ProcessCommand(ICoopCommandArgs strings)
             {
-                return "Failed to retrieve object for ItemObject id: " + itemId;
-            }
+                if (!resolver.TryResolveItemObject(strings[0], out var itemObject, out var error))
+                {
+                    return Failed(error);
+                }
 
-            // Add properties as necessary
-            stringBuilder.AppendLine(itemObject.StringId + ": " + itemObject.Name);
-            stringBuilder.AppendLine("Value: " + itemObject.Value);
-            stringBuilder.AppendLine("Difficulty: " + itemObject.Difficulty);
-            stringBuilder.AppendLine("Tier: " + itemObject.Tier);
-            stringBuilder.AppendLine("Tierf: " + itemObject.Tierf);
-            stringBuilder.AppendLine("Appearance: " + itemObject.Appearance);
+                StringBuilder stringBuilder = new StringBuilder();
 
-            string result = stringBuilder.ToString();
-            if (result.Length > 0)
-            {
-                return result;
+                // Add properties as necessary
+                stringBuilder.AppendLine(itemObject.StringId + ": " + itemObject.Name);
+                stringBuilder.AppendLine("Value: " + itemObject.Value);
+                stringBuilder.AppendLine("Difficulty: " + itemObject.Difficulty);
+                stringBuilder.AppendLine("Tier: " + itemObject.Tier);
+                stringBuilder.AppendLine("Tierf: " + itemObject.Tierf);
+                stringBuilder.AppendLine("Appearance: " + itemObject.Appearance);
+
+                string result = stringBuilder.ToString();
+                if (result.Length > 0)
+                {
+                    return Succeeded(result);
+                }
+                return Failed("Item object not found.");
             }
-            return "Item object not found.";
         }
     }
 }

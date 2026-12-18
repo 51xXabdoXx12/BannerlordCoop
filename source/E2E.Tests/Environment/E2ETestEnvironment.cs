@@ -1,17 +1,30 @@
 ﻿using Common;
 using Common.Logging;
+using Common.Messaging;
+using Common.Network;
+using Common.Network.Coalescing;
 using Common.Tests.Utils;
 using Common.Util;
+using Coop.Core.Server.Connections;
+using Coop.Core.Server.Connections.Messages;
+using Coop.Core.Server.Connections.States;
+using Coop.Core.Server.Services.Time.Handlers;
+using E2E.Tests.Environment.Extensions;
 using E2E.Tests.Environment.Instance;
 using E2E.Tests.Util;
 using GameInterface;
 using GameInterface.AutoSync;
-using GameInterface.DynamicSync;
+using GameInterface.Registry.Auto;
+using GameInterface.Services.MapEvents;
+using GameInterface.Services.Entity;
+using GameInterface.Services.MapEvents.PlayerPartyInteractions;
+using GameInterface.Services.Players;
 using GameInterface.Tests.Bootstrap;
 using GameInterface.Utils;
 using HarmonyLib;
 using Moq;
 using Newtonsoft.Json;
+using System.Net;
 using System.Reflection;
 using TaleWorlds.CampaignSystem;
 using TaleWorlds.Core;
@@ -24,7 +37,7 @@ namespace E2E.Tests.Environment;
 /// <summary>
 /// Testing environment for End to End testing
 /// </summary>
-internal class E2ETestEnvironment : IDisposable 
+public class E2ETestEnvironment : IDisposable
 {
     public IEnumerable<EnvironmentInstance> Clients => IntegrationEnvironment.Clients;
     public EnvironmentInstance Server => IntegrationEnvironment.Server;
@@ -39,31 +52,124 @@ internal class E2ETestEnvironment : IDisposable
     private readonly SemaphoreSlim disposeSemiphore = new(1, 1);
     private bool disposed = false;
 
-    public E2ETestEnvironment(ITestOutputHelper output, int numClients = 2)
+    public E2ETestEnvironment(ITestOutputHelper output, int numClients = 2,
+        Action<Autofac.ContainerBuilder>? configureDependencies = null)
     {
         TestOutputCallback = (logMessage) => output.WriteLine(logMessage);
 
         // Setup logging for tests
         OutputSinkManager.AddLogCallback(TestOutputCallback);
 
-        GameLoopRunner.Instance.SetGameLoopThread();
+        GameThread.Instance.MarkGameThread();
+
+        // An action a previous environment queued but never pumped would otherwise execute inside
+        // this environment's first pump, against a torn-down container and the wrong game statics.
+        GameThread.Instance.DiscardQueuedActions();
 
         GameBootStrap.Initialize();
 
-        IntegrationEnvironment = new TestEnvironment(output, numClients, registerGameInterface: true);
+        // Process-wide interaction state must not leak between E2E test environments.
+        PlayerPartyInteractionDialogState.Clear();
+        ResetBattleModeState();
+
+        IntegrationEnvironment = new TestEnvironment(output, numClients, registerGameInterface: true, configureDependencies);
+
+        StopCampaignTimeHeartbeat();
 
         SetupMainHero();
 
         Server.Resolve<TestMessageBroker>().SetStaticInstance();
         Server.Resolve<IGameInterface>().PatchAll();
-        Server.Resolve<IDynamicSyncPatchCollector>().PatchAll();
+        Server.Resolve<IAutoSyncPatchCollector>().PatchAll();
 
-        SetupDynamicSync();
+        SetupAutoSync();
 
-        foreach (var settlement in Campaign.Current.CampaignObjectManager.Settlements)
+        Server.Call(() =>
         {
-            Server.ObjectManager.AddExisting(settlement.StringId, settlement);
+            foreach (var settlement in Campaign.Current.CampaignObjectManager.Settlements)
+            {
+                Server.ObjectManager.AddExisting(settlement.StringId, settlement);
+            }
+        });
+    }
+
+    /// <summary>
+    /// Stops the server's authoritative campaign-time heartbeat for the lifetime of this environment.
+    /// </summary>
+    private void StopCampaignTimeHeartbeat()
+        => Server.Resolve<CampaignTimeSyncHandler>().Dispose();
+
+    /// <summary>
+    /// Battle-mode gating lives in process-wide statics keyed by object-manager ids, and every
+    /// fresh environment re-mints the same ids (MapEvent_Created_1, ...). A claim leaked by a test
+    /// that never finalized its battle would silently gate joins, updates, and surrender for an
+    /// unrelated later test class that happens to reuse the id.
+    /// </summary>
+    private static void ResetBattleModeState()
+    {
+        ServerBattleModeArbiter.Reset();
+        BattleModeRegistry.End();
+        BattleConclusionGate.IsInCoopBattleMission = false;
+        BattleSpawnGate.EndBattle();
+        BattleSimulationReplay.Reset();
+    }
+
+    /// <summary>
+    /// Associates an already registered player with a connected E2E client peer.
+    /// Use this when a test needs server behavior that depends on a live player,
+    /// such as time-control unpause policies.
+    /// </summary>
+    public void ConnectRegisteredPlayer(EnvironmentInstance client, string controllerId)
+    {
+        Server.Call(() =>
+        {
+            var playerManager = Server.Resolve<IPlayerManager>();
+            playerManager.BindRegisteredPeer(controllerId, client.NetPeer);
+
+            var connections = Server.Resolve<ConnectionCollection>();
+            if (!connections.ConnectionStates.TryGetValue(client.NetPeer, out var connection))
+            {
+                Server.Resolve<IMessageBroker>().Publish(this, new PlayerConnected(client.NetPeer));
+                Assert.True(connections.ConnectionStates.TryGetValue(client.NetPeer, out connection));
+            }
+            connection.SetState<CampaignState>();
+
+            Assert.True(
+                playerManager.TryGetCurrentConnectedPeer(controllerId, out var peer) && ReferenceEquals(peer, client.NetPeer),
+                $"Player '{controllerId}' was not connected to the supplied client peer.");
+        });
+    }
+
+    /// <summary>Runs a returning client's handshake through saved hero validation.
+    /// <c>TransferSaveSnapshotTests</c> covers the save transfer that follows.</summary>
+    public NetworkClientValidated ConnectReturningClient(EnvironmentInstance client, string controllerId)
+    {
+        var endPoint = (IPEndPoint)client.NetPeer;
+        if (endPoint.Address == null)
+        {
+            endPoint.Address = IPAddress.Loopback;
+            endPoint.Port = 4200;
         }
+
+        client.Resolve<IControllerIdProvider>().SetControllerId(controllerId);
+
+        // The join save transfer after resolution needs a real SaveHandler, which the harness campaign lacks.
+        var disabledMethods = new MethodBase[]
+        {
+            AccessTools.Method(typeof(ResolveCharacterState), nameof(ResolveCharacterState.TransferSave)),
+        };
+
+        Server.NetworkSentImmediateMessages.Clear();
+        Server.Call(() =>
+        {
+            Server.SimulateMessage(this, new PlayerConnected(client.NetPeer));
+            Server.SimulateMessage(client.NetPeer, new NetworkClientValidate(controllerId));
+        }, disabledMethods);
+
+        var validated = Assert.Single(Server.NetworkSentImmediateMessages.GetMessages<NetworkClientValidated>());
+        Assert.True(validated.HeroExists, "The returning player was sent to character creation.");
+        Assert.IsType<ResolveCharacterState>(Server.Resolve<ConnectionCollection>().ConnectionStates[client.NetPeer].State);
+        return validated;
     }
 
     public void Dispose()
@@ -74,41 +180,83 @@ internal class E2ETestEnvironment : IDisposable
             if (disposed) return;
             disposed = true;
 
-            if (DynamicSyncConfiguration.Enabled)
+            // Teardown disposes handlers whose Dispose bodies marshal via GameThread.RunSafe; make
+            // this thread the game thread so that work runs inline here instead of queueing onto a
+            // queue that would only be pumped inside a later test's environment.
+            GameThread.Instance.MarkGameThread();
+
+            var disposalFailures = new List<Exception>();
+            void CaptureDisposal(Action dispose)
             {
-                Server.Resolve<DynamicHandler>().Dispose();
-                foreach (var client in Clients)
+                try
                 {
-                    client.Resolve<DynamicHandler>().Dispose();
+                    dispose();
+                }
+                catch (Exception e)
+                {
+                    disposalFailures.Add(e);
                 }
             }
 
-            Server.Dispose();
-
-            foreach (var client in Clients)
+            try
             {
-                client.Dispose();
+                if (AutoSyncConfiguration.Enabled)
+                {
+                    CaptureDisposal(() => Server.Resolve<AutoSyncHandler>().Dispose());
+                    foreach (var client in Clients)
+                    {
+                        CaptureDisposal(() => client.Resolve<AutoSyncHandler>().Dispose());
+                    }
+                }
+
+                CaptureDisposal(Server.Dispose);
+
+                foreach (var client in Clients)
+                {
+                    CaptureDisposal(client.Dispose);
+                }
+            }
+            finally
+            {
+                try
+                {
+                    // Must run even when a disposal above throws: a live container left in ContainerProvider
+                    // makes CallOriginalPolicy deny originals for every later environment-less test in the
+                    // process (the shared Harmony patches stay applied), silently corrupting game-object
+                    // construction there.
+                    OutputSinkManager.RemoveLogCallback(TestOutputCallback);
+                    ContainerProvider.Clear();
+                }
+                finally
+                {
+                    // Nothing queued by this environment may survive into the next one.
+                    GameThread.Instance.DiscardQueuedActions();
+                    // Async tests can re-mark their continuation thread; keep it marked through fixture teardown.
+                    GameThread.Instance.UnmarkGameThread();
+                }
             }
 
-            OutputSinkManager.RemoveLogCallback(TestOutputCallback);
-            ContainerProvider.Clear();
+            if (disposalFailures.Count == 1)
+                throw disposalFailures[0];
+            if (disposalFailures.Count > 1)
+                throw new AggregateException(disposalFailures);
         }
         finally
         {
             disposeSemiphore.Release();
         }
     }
-    private void SetupDynamicSync()
+    private void SetupAutoSync()
     {
-        if (!DynamicSyncConfiguration.Enabled) return;
+        if (!AutoSyncConfiguration.Enabled) return;
 
-        var serverPatcher = Server.Resolve<DynamicSyncPatcher>();
+        var serverPatcher = Server.Resolve<AutoSyncPatcher>();
 
         // Required as Harmony patches are not rebound per test so we need to explicitly rebind only the handlers
-        serverPatcher.BindHandlers(DynamicSyncPatcher.Assembly);
+        serverPatcher.BindHandlers(AutoSyncPatcher.Assembly);
         foreach (var client in Clients)
         {
-            client.Resolve<DynamicSyncPatcher>().BindHandlers(DynamicSyncPatcher.Assembly);
+            client.Resolve<AutoSyncPatcher>().BindHandlers(AutoSyncPatcher.Assembly);
         }
     }
 
@@ -196,6 +344,21 @@ internal class E2ETestEnvironment : IDisposable
     }
 
     /// <summary>
+    /// Registers the objects <typeparamref name="TRegistry"/> picks up after a save loads, on the server and every client.
+    /// </summary>
+    /// <remarks>
+    /// A live game runs this for every registry after loading, but the test campaign doesn't, so game-defined objects such as
+    /// the default <see cref="CharacterAttribute"/>s have no network id until a test registers them.
+    /// </remarks>
+    public void RegisterLoadedObjects<TRegistry, T>() where TRegistry : AutoRegistryBase<T> where T : class
+    {
+        foreach (var instance in Clients.Prepend(Server))
+        {
+            instance.Call(() => instance.Resolve<TRegistry>().RegisterAllObjects());
+        }
+    }
+
+    /// <summary>
     /// Gets the field changed intercept from the given <paramref name="field"/>
     /// </summary>
     /// <param name="field">Field to get intercept from</param>
@@ -251,6 +414,101 @@ internal class E2ETestEnvironment : IDisposable
 
         Assert.True(GenericPatchHelpers.ArrayChangeInterceptCache.TryGetValue(member, out var intercept));
         return intercept;
+    }
+
+    /// <summary>
+    /// Gets the dictionary add intercept from the given <paramref name="member"/>.
+    /// Dictionary intercepts take (instance, dictionary, ...) argument order.
+    /// </summary>
+    /// <param name="member">Member to get intercept from</param>
+    /// <returns>Dictionary add intercept as <see cref="MethodInfo"/></returns>
+    public MethodInfo GetDictionaryAddIntercept(MemberInfo member)
+    {
+        Assert.True(GenericPatchHelpers.DictionaryAddInterceptCache.TryGetValue(member, out var intercept));
+        return intercept;
+    }
+
+    /// <summary>
+    /// Gets the dictionary indexer set intercept from the given <paramref name="member"/>.
+    /// Dictionary intercepts take (instance, dictionary, ...) argument order.
+    /// </summary>
+    /// <param name="member">Member to get intercept from</param>
+    /// <returns>Dictionary indexer set intercept as <see cref="MethodInfo"/></returns>
+    public MethodInfo GetDictionarySetItemIntercept(MemberInfo member)
+    {
+        Assert.True(GenericPatchHelpers.DictionarySetItemInterceptCache.TryGetValue(member, out var intercept));
+        return intercept;
+    }
+
+    /// <summary>
+    /// Gets the dictionary remove intercept from the given <paramref name="member"/>.
+    /// Dictionary intercepts take (instance, dictionary, ...) argument order.
+    /// </summary>
+    /// <param name="member">Member to get intercept from</param>
+    /// <returns>Dictionary remove intercept as <see cref="MethodInfo"/></returns>
+    public MethodInfo GetDictionaryRemoveIntercept(MemberInfo member)
+    {
+        Assert.True(GenericPatchHelpers.DictionaryRemoveInterceptCache.TryGetValue(member, out var intercept));
+        return intercept;
+    }
+
+    /// <summary>
+    /// Gets the dictionary clear intercept from the given <paramref name="member"/>.
+    /// Dictionary intercepts take (instance, dictionary) argument order.
+    /// </summary>
+    /// <param name="member">Member to get intercept from</param>
+    /// <returns>Dictionary clear intercept as <see cref="MethodInfo"/></returns>
+    public MethodInfo GetDictionaryClearIntercept(MemberInfo member)
+    {
+        Assert.True(GenericPatchHelpers.DictionaryClearInterceptCache.TryGetValue(member, out var intercept));
+        return intercept;
+    }
+
+    /// <summary>
+    /// Gets the PropertyOwner SetPropertyValue intercept from the given <paramref name="member"/>.
+    /// PropertyOwner intercepts take (instance, owner, ...) argument order.
+    /// </summary>
+    /// <param name="member">Member to get intercept from</param>
+    /// <returns>PropertyOwner set intercept as <see cref="MethodInfo"/></returns>
+    public MethodInfo GetPropertyOwnerSetIntercept(MemberInfo member)
+    {
+        Assert.True(GenericPatchHelpers.PropertyOwnerSetInterceptCache.TryGetValue(member, out var intercept));
+        return intercept;
+    }
+
+    /// <summary>
+    /// Gets the PropertyOwner ClearAllProperty intercept from the given <paramref name="member"/>.
+    /// PropertyOwner intercepts take (instance, owner) argument order.
+    /// </summary>
+    /// <param name="member">Member to get intercept from</param>
+    /// <returns>PropertyOwner clear intercept as <see cref="MethodInfo"/></returns>
+    public MethodInfo GetPropertyOwnerClearIntercept(MemberInfo member)
+    {
+        Assert.True(GenericPatchHelpers.PropertyOwnerClearInterceptCache.TryGetValue(member, out var intercept));
+        return intercept;
+    }
+
+    /// <summary>
+    /// Drains the server's per-tick send coalescer the way <c>CoopServer.Update</c> does, delivering any
+    /// coalesced sends (e.g. Hero.Gold) to clients. A no-op when nothing is buffered.
+    /// </summary>
+    public void FlushCoalescer()
+    {
+        Server.Call(() => Server.Resolve<ISendCoalescer>().Flush(Server.Resolve<INetwork>()));
+    }
+
+    /// <summary>
+    /// Pumps the server, flushes its coalesced sends and pumps every client, twice, so a reply the server sends from a
+    /// game-thread action reaches the clients too.
+    /// </summary>
+    public void PumpAndFlush()
+    {
+        for (int i = 0; i < 2; i++)
+        {
+            Server.PumpGameThread();
+            FlushCoalescer();
+            foreach (var client in Clients) client.PumpGameThread();
+        }
     }
 
     /// <summary>
@@ -934,6 +1192,10 @@ internal class E2ETestEnvironment : IDisposable
             propertyInfo.SetValue(serverInstance, serverValue);
         });
 
+        // A coalesced member (e.g. Hero.Gold) buffers its send until the tick flush, so drain it before
+        // reading client state. Inert for non-coalesced members: nothing is buffered.
+        FlushCoalescer();
+
         // Assert
         foreach (var client in Clients)
         {
@@ -1088,7 +1350,8 @@ internal class E2ETestEnvironment : IDisposable
         {
             var expectedId = testEnvironment.CreateRegisteredObject<TItem>();
             var fieldInfo = AccessTools.Field(typeof(TDeclaring), fieldName);
-            var intercept = testEnvironment.GetCollectionAddIntercept(fieldInfo);
+            var setIntercept = testEnvironment.GetPropertyOwnerSetIntercept(fieldInfo);
+            var clearIntercept = testEnvironment.GetPropertyOwnerClearIntercept(fieldInfo);
             foreach (var client in Clients)
             {
                 Assert.True(client.ObjectManager.TryGetObject<TInstance>(instanceId, out var clientInstance));
@@ -1102,7 +1365,7 @@ internal class E2ETestEnvironment : IDisposable
 
                 var owner = (PropertyOwner<TItem>)fieldInfo.GetValue(serverInstance);
                 Assert.NotNull(owner);
-                intercept.Invoke(null, new object[] { owner, serverTrait, 1, serverInstance });
+                setIntercept.Invoke(null, new object[] { serverInstance, owner, serverTrait, 1 });
 
                 Assert.Equal(1, owner.GetPropertyValue(serverTrait));
             });
@@ -1113,11 +1376,29 @@ internal class E2ETestEnvironment : IDisposable
                 Assert.True(client.ObjectManager.TryGetObject<TItem>(expectedId, out var clientTrait));
 
                 var owner = (PropertyOwner<TItem>)fieldInfo.GetValue(clientInstance);
-                Assert.NotNull(clientInstance);
                 Assert.NotNull(owner);
                 Assert.Equal(1, owner.GetPropertyValue(clientTrait));
-                Assert.NotNull(owner);
-                Assert.Equal(1, owner.GetPropertyValue(clientTrait));
+            }
+
+            // Clear propagates through its own message pair and empties the owner in place
+            Server.Call(() =>
+            {
+                Assert.True(Server.ObjectManager.TryGetObject<TInstance>(instanceId, out var serverInstance));
+                Assert.True(Server.ObjectManager.TryGetObject<TItem>(expectedId, out var serverTrait));
+
+                var owner = (PropertyOwner<TItem>)fieldInfo.GetValue(serverInstance);
+                clearIntercept.Invoke(null, new object[] { serverInstance, owner });
+
+                Assert.Equal(0, owner.GetPropertyValue(serverTrait));
+            });
+
+            foreach (var client in Clients)
+            {
+                Assert.True(client.ObjectManager.TryGetObject<TInstance>(instanceId, out var clientInstance));
+                Assert.True(client.ObjectManager.TryGetObject<TItem>(expectedId, out var clientTrait));
+
+                var owner = (PropertyOwner<TItem>)fieldInfo.GetValue(clientInstance);
+                Assert.Equal(0, owner.GetPropertyValue(clientTrait));
             }
         }
 

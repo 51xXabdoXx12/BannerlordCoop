@@ -1,19 +1,17 @@
 ﻿using GameInterface.AutoSync;
-using GameInterface.DynamicSync;
 using HarmonyLib;
-using System;
-using System.Collections.Generic;
-using System.Text;
 using static TaleWorlds.CampaignSystem.Siege.SiegeEvent;
 
 namespace GameInterface.Services.SiegeEngines
 {
-    internal class SiegeEnginesContainerSync: IDynamicSync
+    internal class SiegeEnginesContainerSync: IAutoSync
     {
-        public SiegeEnginesContainerSync(DynamicSyncRegistry autoSyncBuilder)
+        public SiegeEnginesContainerSync(AutoSyncRegistry autoSyncBuilder)
         {
             // Fields
-            //autoSyncBuilder.AddField(AccessTools.Field(typeof(SiegeEnginesContainer), nameof(SiegeEnginesContainer.SiegePreparations)));
+            // The deployed/reserved collections are hand-synced through SiegeEnginesContainerPatches
+            // because their writes are per-index array stores AutoSync cannot intercept.
+            autoSyncBuilder.AddField(AccessTools.Field(typeof(SiegeEnginesContainer), nameof(SiegeEnginesContainer.SiegePreparations)));
         }
     }
 }

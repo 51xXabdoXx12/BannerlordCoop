@@ -6,9 +6,6 @@ using GameInterface.Policies;
 using GameInterface.Services.Settlements.Messages;
 using HarmonyLib;
 using Serilog;
-using System;
-using System.Collections.Generic;
-using System.Text;
 using TaleWorlds.CampaignSystem.Settlements;
 
 namespace GameInterface.Services.Settlements.Patches
@@ -39,7 +36,7 @@ namespace GameInterface.Services.Settlements.Patches
 
         internal static void RunSettlementComponentGoldChanged(SettlementComponent settlementComp, int gold)
         {
-            GameLoopRunner.RunOnMainThread(() =>
+            GameThread.Run(() =>
             {
                 using (new AllowedThread())
                 {

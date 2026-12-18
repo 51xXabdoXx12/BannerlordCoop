@@ -1,28 +1,31 @@
-﻿using Common.Logging;
+﻿using Common;
 using Common.Messaging;
 using Common.Network;
 using Common.Util;
 using GameInterface.Services.GuantletMapEventVisuals.Messages;
+using GameInterface.Services.MapEvents.Initialization;
 using GameInterface.Services.ObjectManager;
 using SandBox.GauntletUI.Map;
-using Serilog;
-using System;
 
 namespace GameInterface.Services.GuantletMapEventVisuals.Handlers;
 
 internal class GauntletMapEventVisaulHandler : IHandler
 {
-    private static readonly ILogger Logger = LogManager.GetLogger<GauntletMapEventVisaulHandler>();
-
     private readonly IMessageBroker messageBroker;
     private readonly IObjectManager objectManager;
     private readonly INetwork network;
+    private readonly IMapEventInitializationBarrier initializationBarrier;
 
-    public GauntletMapEventVisaulHandler(IMessageBroker messageBroker, IObjectManager objectManager, INetwork network)
+    public GauntletMapEventVisaulHandler(
+        IMessageBroker messageBroker,
+        IObjectManager objectManager,
+        INetwork network,
+        IMapEventInitializationBarrier initializationBarrier)
     {
         this.messageBroker = messageBroker;
         this.objectManager = objectManager;
         this.network = network;
+        this.initializationBarrier = initializationBarrier;
         messageBroker.Subscribe<GauntletMapEventVisualInitialized>(Handle_GauntletMapEventVisualInitialized);
         messageBroker.Subscribe<NetworkGauntletMapEventVisualInitialized>(Handle_NetworkGauntletMapEventVisualInitialized);
     }
@@ -32,6 +35,7 @@ internal class GauntletMapEventVisaulHandler : IHandler
         messageBroker.Unsubscribe<GauntletMapEventVisualInitialized>(Handle_GauntletMapEventVisualInitialized);
         messageBroker.Unsubscribe<NetworkGauntletMapEventVisualInitialized>(Handle_NetworkGauntletMapEventVisualInitialized);
     }
+
     private void Handle_GauntletMapEventVisualInitialized(MessagePayload<GauntletMapEventVisualInitialized> payload)
     {
         var obj = payload.What;
@@ -45,24 +49,14 @@ internal class GauntletMapEventVisaulHandler : IHandler
 
     private void Handle_NetworkGauntletMapEventVisualInitialized(MessagePayload<NetworkGauntletMapEventVisualInitialized> payload)
     {
-        if (!objectManager.TryGetObjectWithLogging<GauntletMapEventVisual>(payload.What.InstanceId, out var visual))
-            return;
+        var instanceId = payload.What.InstanceId;
+        var position = payload.What.Position;
 
-        using(new AllowedThread())
+        GameThread.RunSafe(() =>
         {
-            try
-            {
-                // Initialize from this client's own map-event visibility, not the server's. The server
-                // force-spots every party (no main party) so its value is always visible; map-event icon
-                // visibility is local (see MapEventVisibilityClientPatch), and the vanilla IsVisible setter
-                // keeps the visual in lock-step, so seeding the visual from the local value keeps the icon
-                // and battle sound consistent here instead of starting in the server-visible state.
-                visual.Initialize(payload.What.Position, visual.MapEvent?.IsVisible ?? false);
-            }
-            catch (Exception ex)
-            {
-                Logger.Error(ex, "Failed to initialize GauntletMapEventVisual with InstanceId {InstanceId}", payload.What.InstanceId);
-            }
-        }
+            if (!objectManager.TryGetObjectWithLogging<GauntletMapEventVisual>(instanceId, out var visual))
+                return;
+            initializationBarrier.DeferVisual(visual, position);
+        });
     }
 }

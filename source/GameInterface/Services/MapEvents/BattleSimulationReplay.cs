@@ -63,14 +63,36 @@ internal static class BattleSimulationReplay
     private static string mapEventId;
     private static bool finishRequested;
     private static bool skipRequested;
+    private static bool isSpectator;
+    private static bool cancellationRequested;
+
+    /// <summary>True while a playback is active for the given map event (initiator or spectator).</summary>
+    public static bool IsActiveFor(string id) => mapEventId != null && mapEventId == id;
 
     /// <summary>Begin a fresh playback for the given map event.</summary>
-    public static void Begin(string id)
+    public static void Begin(string id, bool spectator = false)
     {
         arrivedRounds.Clear();
         mapEventId = id;
         finishRequested = false;
         skipRequested = false;
+        isSpectator = spectator;
+        cancellationRequested = false;
+    }
+
+    /// <summary>
+    /// Drops any in-flight playback. For session/test-environment boundaries: a playback left
+    /// active under a stale map-event id would swallow ticks for an unrelated future battle that
+    /// reuses the id.
+    /// </summary>
+    public static void Reset()
+    {
+        arrivedRounds.Clear();
+        mapEventId = null;
+        finishRequested = false;
+        skipRequested = false;
+        isSpectator = false;
+        cancellationRequested = false;
     }
 
     /// <summary>Queue a round streamed from the server (applied on the next tick).</summary>
@@ -105,8 +127,16 @@ internal static class BattleSimulationReplay
             simulation.IsSimulationFinished = true;
             simulation.BattleObserver?.BattleResultsReady();
             mapEventId = null;
+            isSpectator = false;
+            cancellationRequested = false;
             return;
         }
+
+        if (cancellationRequested) return;
+
+        // A spectator only mirrors the rounds the initiator's pacing produces; it never drives the simulation.
+        if (isSpectator)
+            return;
 
         int state = GetSimulationState(simulation);
         switch (state)
@@ -151,6 +181,27 @@ internal static class BattleSimulationReplay
             observer.TroopNumberChanged(change.Side, change.Party, change.Character,
                 change.Number, change.NumberKilled, change.NumberWounded, change.NumberRouted, change.KillCount, change.NumberReadyToUpgrade);
         }
+    }
+
+    // Ends an unfinished local playback and returns its MapEventId;
+    // Spectators and simulations already completed by the server do not request cancellation.
+    public static bool TryRequestCancellation(out string cancelledMapEventId)
+    {
+        cancelledMapEventId = null;
+
+        if (mapEventId == null || finishRequested || isSpectator || cancellationRequested) return false;
+
+        cancellationRequested = true;
+        cancelledMapEventId = mapEventId;
+        return true;
+    }
+
+    public static bool ConfirmCancellation(string cancelledMapEventId)
+    {
+        if (!IsActiveFor(cancelledMapEventId)) return false;
+
+        Reset();
+        return true;
     }
 
     private static int GetSimulationState(BattleSimulation simulation)

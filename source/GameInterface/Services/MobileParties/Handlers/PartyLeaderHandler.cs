@@ -1,13 +1,16 @@
-using Common;
+﻿using Common;
 using Common.Logging;
 using Common.Messaging;
 using Common.Network;
 using Common.Util;
+using GameInterface.Services.MobileParties.Extensions;
 using GameInterface.Services.MobileParties.Messages;
 using GameInterface.Services.ObjectManager;
+using GameInterface.Services.Party;
 using Serilog;
 using TaleWorlds.CampaignSystem;
 using TaleWorlds.CampaignSystem.Party;
+using TaleWorlds.Core;
 
 namespace GameInterface.Services.MobileParties.Handlers;
 
@@ -56,7 +59,7 @@ internal class PartyLeaderHandler : IHandler
     {
         // Resolve and apply on the main thread: objectManager can be mutated concurrently by the main
         // thread's Add/Remove, and ChangePartyLeader must only run there.
-        GameLoopRunner.RunOnMainThread(() =>
+        GameThread.Run(() =>
         {
             if (!objectManager.TryGetObjectWithLogging<MobileParty>(payload.What.MobilePartyId, out var mobileParty))
                 return;
@@ -70,7 +73,17 @@ internal class PartyLeaderHandler : IHandler
                 mobileParty.ChangePartyLeader(newLeader);
             }
 
-            // The leader drives the party's map figure; rebuild it so the change is reflected visually.
+            var logic = PartyScreenRosterRefresher.GetOpenLogic(Game.Current?.GameStateManager);
+            if (ReferenceEquals(logic?.RightOwnerParty?.MobileParty, mobileParty))
+                logic._initialData.RightPartyLeaderHero = newLeader;
+            if (ReferenceEquals(logic?.LeftOwnerParty?.MobileParty, mobileParty))
+                logic._initialData.LeftPartyLeaderHero = newLeader;
+
+            // The leader drives the party's map figure; refresh and rebuild it so the change is reflected visually.
+            if (mobileParty.Party == null) return;
+
+            if (Campaign.Current != null && MobileParty.MainParty != null && !mobileParty.IsCurrentlyAtSea)
+                mobileParty.Party.UpdateVisibilityAndInspected(mobileParty.Position, 0f);
             mobileParty.Party.SetVisualAsDirty();
         });
     }

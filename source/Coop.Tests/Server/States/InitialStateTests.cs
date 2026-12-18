@@ -1,10 +1,12 @@
 ﻿using Autofac;
 using Common.Messaging;
 using Coop.Core.Server;
+using Coop.Core.Server.Services.Save;
 using Coop.Core.Server.States;
-using Coop.Tests.Mocks;
-using GameInterface.Registry.Messages;
+using GameInterface.Registry;
 using GameInterface.Services.GameState.Messages;
+using Moq;
+using System.Collections.Generic;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -49,6 +51,31 @@ namespace Coop.Tests.Server.States
 
             // Assert
             Assert.IsType<InitialServerState>(serverLogic.State);
+        }
+
+        [Fact]
+        public void CampaignReady_RepairsLoadedSaveAfterPatchingLifetimesAndBeforeRunning()
+        {
+            var calls = new List<string>();
+            var serverLogic = serverComponent.Container.Resolve<IServerLogic>();
+            var initialState = Assert.IsType<InitialServerState>(serverLogic.State);
+            var registryManager = serverComponent.Container.Resolve<Mock<IRegistryManager>>();
+            var loadedSaveRepairer = serverComponent.Container.Resolve<Mock<ILoadedSaveRepairer>>();
+            registryManager.Setup(manager => manager.RegisterAllGameObjects())
+                .Callback(() => calls.Add("register"));
+            registryManager.Setup(manager => manager.PatchLifetimes())
+                .Callback(() => calls.Add("patch"));
+            loadedSaveRepairer.Setup(repairer => repairer.RepairLoadedSave())
+                .Callback(() =>
+                {
+                    Assert.Same(initialState, serverLogic.State);
+                    calls.Add("repair");
+                });
+
+            initialState.Handle_CampaignReady(new MessagePayload<CampaignReady>(null, new CampaignReady()));
+
+            Assert.Equal(new[] { "register", "patch", "repair" }, calls);
+            Assert.IsType<ServerRunningState>(serverLogic.State);
         }
     }
 }

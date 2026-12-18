@@ -1,48 +1,29 @@
-﻿using GameInterface.Serialization.External;
+﻿using Autofac;
+using Common.Serialization;
 using GameInterface.Serialization;
-using System.Collections.Generic;
-using Xunit;
-using TaleWorlds.CampaignSystem.Party.PartyComponents;
+using GameInterface.Serialization.External;
+using GameInterface.Tests.Bootstrap;
+using GameInterface.Tests.Bootstrap.Modules;
+using GameInterface.Tests.Services.SiegeEvents;
 using System.Runtime.Serialization;
 using TaleWorlds.CampaignSystem;
-using TaleWorlds.CampaignSystem.Settlements;
-using System.Reflection;
 using TaleWorlds.CampaignSystem.Party;
-using GameInterface.Tests.Bootstrap;
+using TaleWorlds.CampaignSystem.Party.PartyComponents;
+using TaleWorlds.CampaignSystem.Settlements;
 using TaleWorlds.Library;
-using Autofac;
-using GameInterface.Tests.Bootstrap.Modules;
-using Common.Serialization;
+using Xunit;
 
 namespace GameInterface.Tests.Serialization.SerializerTests
 {
+    [Collection(nameof(CampaignCurrentCollection))]
     public class BanditPartyComponentSerializationTest
     {
-        readonly IContainer container;
+        readonly ILifetimeScope container;
         public BanditPartyComponentSerializationTest()
         {
             GameBootStrap.Initialize();
 
-            ContainerBuilder builder = new ContainerBuilder();
-
-            builder.RegisterModule<SerializationTestModule>();
-
-            container = builder.Build();
-        }
-
-        [Fact]
-        public void BanditPartyComponent_Serialize()
-        {
-            BanditPartyComponent item = (BanditPartyComponent)FormatterServices.GetUninitializedObject(typeof(BanditPartyComponent));
-
-            var factory = container.Resolve<IBinaryPackageFactory>();
-            BanditPartyComponentBinaryPackage package = new BanditPartyComponentBinaryPackage(item, factory);
-
-            package.Pack();
-
-            byte[] bytes = BinaryFormatterSerializer.Serialize(package);
-
-            Assert.NotEmpty(bytes);
+            container = SerializationTestContainer.BeginScope();
         }
 
         [Fact]
@@ -80,11 +61,11 @@ namespace GameInterface.Tests.Serialization.SerializerTests
 
             package.Pack();
 
-            byte[] bytes = BinaryFormatterSerializer.Serialize(package);
+            byte[] bytes = BinaryPackageSerializer.Serialize(package);
 
             Assert.NotEmpty(bytes);
 
-            object obj = BinaryFormatterSerializer.Deserialize(bytes);
+            object obj = BinaryPackageSerializer.Deserialize(bytes);
 
             Assert.IsType<BanditPartyComponentBinaryPackage>(obj);
 

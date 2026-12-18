@@ -1,24 +1,20 @@
-﻿using GameInterface.Serialization;
-using System.Collections.Generic;
-using Xunit;
-using TaleWorlds.CampaignSystem;
-using GameInterface.Serialization.Native;
-using Autofac;
+﻿using Autofac;
 using Common.Serialization;
+using GameInterface.Serialization;
+using GameInterface.Serialization.Native;
 using GameInterface.Tests.Bootstrap.Modules;
+using System.Collections.Generic;
+using TaleWorlds.CampaignSystem;
+using Xunit;
 
 namespace GameInterface.Tests.Serialization.SerializerTests
 {
     public class DictionarySerializerTest
     {
-        IContainer container;
+        ILifetimeScope container;
         public DictionarySerializerTest()
         {
-            ContainerBuilder builder = new ContainerBuilder();
-
-            builder.RegisterModule<SerializationTestModule>();
-
-            container = builder.Build();
+            container = SerializationTestContainer.BeginScope();
         }
 
         [Fact]
@@ -36,7 +32,7 @@ namespace GameInterface.Tests.Serialization.SerializerTests
 
             package.Pack();
 
-            byte[] bytes = BinaryFormatterSerializer.Serialize(package);
+            byte[] bytes = BinaryPackageSerializer.Serialize(package);
 
             Assert.NotEmpty(bytes);
         }
@@ -58,11 +54,11 @@ namespace GameInterface.Tests.Serialization.SerializerTests
 
             package.Pack();
 
-            byte[] bytes = BinaryFormatterSerializer.Serialize(package);
+            byte[] bytes = BinaryPackageSerializer.Serialize(package);
 
             Assert.NotEmpty(bytes);
 
-            object obj = BinaryFormatterSerializer.Deserialize(bytes);
+            object obj = BinaryPackageSerializer.Deserialize(bytes);
 
             Assert.IsType<DictionaryBinaryPackage>(obj);
 

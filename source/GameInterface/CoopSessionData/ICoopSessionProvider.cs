@@ -10,5 +10,5 @@ public interface ICoopSessionProvider : IGameAbstraction
 
 public class CoopSessionProvider : ICoopSessionProvider
 {
-    public ICoopSession CoopSession { get; set;}
+    public ICoopSession CoopSession { get; set; } = Save.Data.CoopSession.Empty;
 }

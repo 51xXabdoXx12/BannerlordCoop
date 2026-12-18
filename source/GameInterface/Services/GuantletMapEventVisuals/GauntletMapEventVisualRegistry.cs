@@ -14,7 +14,10 @@ namespace GameInterface.Services.GuantletMapEventVisuals;
 internal class GauntletMapEventVisualRegistry : AutoRegistryBase<GauntletMapEventVisual>
 {
     public override bool Debug => true;
-    public GauntletMapEventVisualRegistry(ILogger logger, IAutoRegistryFactory autoRegistryFactory, IObjectManager objectManager)
+    public GauntletMapEventVisualRegistry(
+        ILogger logger,
+        IAutoRegistryFactory autoRegistryFactory,
+        IObjectManager objectManager)
         : base(logger, autoRegistryFactory, objectManager)
     {
     }
@@ -49,27 +52,30 @@ internal class GauntletMapEventVisualRegistry : AutoRegistryBase<GauntletMapEven
 
     public override void OnClientCreated(GauntletMapEventVisual visual, string id)
     {
-        var visualCreator = Campaign.Current.VisualCreator.MapEventVisualCreator as GauntletMapEventVisualCreator;
+        var visualCreator = Campaign.Current?.VisualCreator?.MapEventVisualCreator as GauntletMapEventVisualCreator;
 
         OnInitializedField.SetValue(
             visual,
-            new Action<GauntletMapEventVisual>(visualCreator.OnMapEventInitialized));
+            new Action<GauntletMapEventVisual>(value =>
+                visualCreator?.Handlers?.ForEach(handler => handler.OnInitialized(value))));
 
         OnVisibilityChangedField.SetValue(
             visual,
-            new Action<GauntletMapEventVisual>(visualCreator.OnMapEventVisibilityChanged));
+            new Action<GauntletMapEventVisual>(value =>
+                visualCreator?.Handlers?.ForEach(handler => handler.OnEventVisibilityChanged(value))));
 
         OnDeactivateField.SetValue(
             visual,
-            new Action<GauntletMapEventVisual>(visualCreator.OnMapEventOver));
+            new Action<GauntletMapEventVisual>(value =>
+            {
+                visualCreator?._listOfEvents.Remove(value);
+                visualCreator?.Handlers?.ForEach(handler => handler.OnEventEnded(value));
+            }));
     }
 
     public override void OnClientDestroyed(GauntletMapEventVisual obj, string id)
     {
-        using (new AllowedThread())
-        {
-            obj.OnMapEventEnd();
-        }
+        using (new AllowedThread()) obj.OnMapEventEnd();
     }
 
     public override void OnServerCreated(GauntletMapEventVisual obj, string id)

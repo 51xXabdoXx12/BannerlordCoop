@@ -368,6 +368,8 @@ MigrationBackup/
 
 # Exclude .NET assemblies from source
 *.dll
+# Vendored reference assemblies are tracked deliberately
+!source/libs/**/*.dll
 
 ### VisualStudioCode ###
 .vscode/*
@@ -538,6 +540,7 @@ MigrationBackup/
 
 # End of https://www.gitignore.io/api/csharp,powershell,dotnetcore,visualstudio,visualstudiocode
 DockerAssembliesTemp/**
+# Legacy game junction, replaced by BANNERLORD_DIR. Still ignored so a leftover link never gets staged.
 mb2
 mb2/**
 source/.editorconfig
@@ -549,5 +552,13 @@ source/.idea
 !*MissionTestMod.csproj.user
 # CodeRush
 /source/.cr/personal
-# ServerHeadless dev scratch helper (machine-specific paths)
-source/ServerHeadless/run.ps1
+
+.pi-subagents/**
+.pi/**
+
+# Repo-local MCP publish, operator profiles and run artifacts
+/.mcp-local/
+
+# Generated scenario scripts run from ignored artifacts through the shared runner.
+/doc/automated-testing/scenarios/**/*.ps1
+/doc/automated-testing/scenarios/**/*.sh

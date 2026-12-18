@@ -1,30 +1,22 @@
 ﻿using Common;
 using Common.Logging;
 using Common.Messaging;
-using Common.Util;
 using GameInterface.Policies;
-using GameInterface.Services.Heroes.Patches;
-using GameInterface.Services.MobileParties.Data;
 using GameInterface.Services.MobileParties.Extensions;
 using GameInterface.Services.MobileParties.Messages.Lifetime;
 using GameInterface.Services.ObjectManager;
 using HarmonyLib;
 using Serilog;
-using System;
-using System.Collections.Generic;
-using System.Reflection;
-using System.Reflection.Emit;
-using TaleWorlds.CampaignSystem;
 using TaleWorlds.CampaignSystem.Actions;
 using TaleWorlds.CampaignSystem.Party;
 using TaleWorlds.CampaignSystem.Settlements;
-using TaleWorlds.ObjectSystem;
 
 namespace GameInterface.Services.MobileParties.Patches;
 
 /// <summary>
 /// Patches for lifecycle of <see cref="MobileParty"/> objects.
 /// </summary>
+#if DEBUG
 [HarmonyPatch(typeof(MobileParty))]
 internal class PartyLifetimePatches
 {
@@ -34,9 +26,10 @@ internal class PartyLifetimePatches
     [HarmonyPostfix]
     private static void PostfixCtor(MobileParty __instance)
     {
-        Logger.Debug("[{Instance}] MobileParty created with name {partyName}, {StringId}", __instance, __instance.Name, __instance.StringId);
+        Logger.Debug("MobileParty created: {StringId}", __instance.StringId);
     }
 }
+#endif
 
 [HarmonyPatch(typeof(DestroyPartyAction))]
 internal class DestroyPartyActionPatch
@@ -54,7 +47,31 @@ internal class DestroyPartyActionPatch
 
         if (ModInformation.IsClient)
         {
-            Logger.Error("Client attempted to apply DestroyPartyAction for party {partyName}, {StringId}", destroyedParty.Name, destroyedParty.StringId);
+            // A player destroying a party directly (e.g. recruiting surrendering bandits via
+            // dialogue) only ever happens on the conversing client, and the local destroy alone
+            // leaves the party alive on every other peer (a zombie). Forward it so the server
+            // destroys the party authoritatively and the destruction replicates to the other peers.
+            if (destroyerParty == MobileParty.MainParty?.Party)
+            {
+                MessageBroker.Instance.Publish(null, new DestroyPartyRequested(destroyerParty, destroyedParty));
+            }
+            else
+            {
+                Logger.Error("Client attempted to apply DestroyPartyAction for party {partyName}, {StringId}", destroyedParty.Name, destroyedParty.StringId);
+            }
+
+            // A server-managed party may only die via the replicated destroy (the receive path
+            // applies under AllowedThread and never reaches here). Vanilla menu-init cleanup —
+            // e.g. the town menu destroying an empty garrison — would otherwise run the full local
+            // removal and leave a half-dead party (null CurrentSettlement, IsGarrison still set)
+            // that crashes anything walking it, like the siege spawn's morale checks. A party the
+            // server never registered (e.g. quest-spawned) still destroys locally as before.
+            if (ContainerProvider.TryResolve<IObjectManager>(out var objectManager)
+                && objectManager.TryGetId(destroyedParty, out _))
+            {
+                return false;
+            }
+
             return true;
         }
 
@@ -81,16 +98,19 @@ internal class DestroyPartyActionPatch
 
     [HarmonyPatch(nameof(DestroyPartyAction.ApplyForDisbanding))]
     [HarmonyPrefix]
-    private static void PrefixApplyForDisbanding(MobileParty disbandedParty, Settlement relatedSettlement)
+    private static bool PrefixApplyForDisbanding(MobileParty disbandedParty, Settlement relatedSettlement)
     {
-        if (CallOriginalPolicy.IsOriginalAllowed()) return;
+        if (IsProtectedPlayerParty(disbandedParty)) return false;
+
+        if (CallOriginalPolicy.IsOriginalAllowed()) return true;
 
         if (ModInformation.IsClient)
         {
             Logger.Error("Client attempted to apply DestroyPartyAction for disbanding party {partyName}, {StringId}", disbandedParty.Name, disbandedParty.StringId);
-            return;
+            return true;
         }
 
         MessageBroker.Instance.Publish(null, new PartyDisbanded(disbandedParty, relatedSettlement));
+        return true;
     }
 }

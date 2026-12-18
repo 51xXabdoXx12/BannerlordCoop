@@ -1,11 +1,12 @@
 ﻿using Autofac;
 using Coop.Core.Server;
-using GameInterface.DynamicSync;
+using Coop.Core.Server.Connections;
+using Coop.Core.Server.Services.Telemetry;
+using Coop.Tests.Mocks;
 using GameInterface.Registry;
-using GameInterface.Services.Entity;
-using GameInterface.Services.Heroes.Interfaces;
-using GameInterface.Services.MobileParties.Interfaces;
-using GameInterface.Services.Modules.Interfaces;
+using GameInterface.Services.Players;
+using GameInterface.Services.Players.Data;
+using LiteNetLib;
 using Moq;
 using Xunit.Abstractions;
 
@@ -18,6 +19,26 @@ internal class ServerTestComponent : TestComponentBase
         var builder = new ContainerBuilder();
         builder.RegisterModule<ServerModule>();
         builder.RegisterModule<RegistryModule>();
+        builder.RegisterType<MockServerTelemetryUploader>()
+            .As<IServerTelemetryUploader>()
+            .As<IBattlesFoughtUploader>()
+            .SingleInstance();
+
+        RegisterMock<ICoopServer>(builder);
+        RegisterMock<IJoinValidationDenialLog>(builder);
+
         Container = BuildContainer(builder);
+    }
+
+    /// <summary>Makes the player manager mock bind <paramref name="peer"/> to a registration and returns it.</summary>
+    /// <remarks>Pass it as the acknowledged player, since the join save only goes to a peer that still plays it.</remarks>
+    public Player BindPeerToPlayer(NetPeer peer)
+    {
+        var player = new Player("BoundController", "Hero_Bound", "MobileParty_Bound", "Clan_Bound", "Character_Bound");
+        var playerManager = Container.Resolve<Mock<IPlayerManager>>();
+        playerManager
+            .Setup(manager => manager.TryGetCurrentPlayer(It.Is<NetPeer>(candidate => ReferenceEquals(candidate, peer)), out player))
+            .Returns(true);
+        return player;
     }
 }

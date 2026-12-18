@@ -1,5 +1,8 @@
-using Common.Logging;
+﻿using Common.Logging;
+using GameInterface.Services.MobilePartyAIs.Patches;
+using GameInterface.Services.Issues.Quests.ArmyOfPoachers;
 using Serilog;
+using System.Linq;
 using TaleWorlds.CampaignSystem;
 using TaleWorlds.CampaignSystem.MapEvents;
 using TaleWorlds.CampaignSystem.Party;
@@ -24,65 +27,206 @@ internal sealed class MapEventBattleFactory
 
     /// <summary>
     /// Creates the <see cref="MapEvent"/> the supplied parties would produce in <c>StartBattleInternal</c>.
-    /// Must be called on the main thread inside an <see cref="Common.Util.AllowedThread"/> scope.
+    /// Must be called on the main thread with synchronization patches enabled.
     /// </summary>
     /// <returns>The created <see cref="MapEvent"/>, or null if no proper type could be determined.</returns>
     public static MapEvent CreateMapEvent(PartyBase attacker, PartyBase defender, BattleCreationFlags flags)
     {
-        var mapEventManager = Campaign.Current.MapEventManager;
-
-        if (flags.ForceRaid)
-            return RaidEventComponent.CreateRaidEvent(attacker, defender).MapEvent;
-
-        if (flags.ForceSallyOut)
-            return mapEventManager.StartSallyOutMapEvent(attacker, defender);
-
-        if (flags.ForceVolunteers)
-            return ForceVolunteersEventComponent.CreateForceSuppliesEvent(attacker, defender).MapEvent;
-
-        if (flags.ForceSupplies)
-            return ForceSuppliesEventComponent.CreateForceSuppliesEvent(attacker, defender).MapEvent;
-
-        if (defender.IsSettlement)
+        if (!CanCreateMapEvent(attacker, defender, flags))
         {
-            if (defender.Settlement.IsFortification)
-                return mapEventManager.StartSiegeMapEvent(attacker, defender);
-
-            if (defender.Settlement.IsVillage)
-                return RaidEventComponent.CreateRaidEvent(attacker, defender).MapEvent;
-
-            if (defender.Settlement.IsHideout)
-                return HideoutEventComponent.CreateHideoutEvent(attacker, defender, flags.ForceHideoutSendTroops).MapEvent;
-
-            Logger.Error(
-                "Proper map event type could not be determined for settlement battle. Attacker={Attacker}, Defender={Defender}",
-                attacker.Name,
-                defender.Name);
+            Logger.Warning(
+                "Rejecting map event creation for unavailable parties. Attacker={Attacker}, Defender={Defender}",
+                attacker?.MobileParty?.StringId ?? attacker?.Settlement?.StringId,
+                defender?.MobileParty?.StringId ?? defender?.Settlement?.StringId);
             return null;
         }
 
+        var mapEventManager = Campaign.Current.MapEventManager;
+
+        if (TryCreateForcedMapEvent(attacker, defender, flags, out var mapEvent))
+            return mapEvent;
+
+        if (defender.IsSettlement)
+            return CreateSettlementMapEvent(attacker, defender, flags);
+
+        if (TryCreateAmbushOrBlockadeMapEvent(attacker, defender, flags, out mapEvent))
+            return mapEvent;
+
+        if (TryCreateMobileSettlementMapEvent(attacker, defender, out mapEvent))
+            return mapEvent;
+
+        return CreateFieldBattleEvent(attacker, defender, mapEventManager);
+    }
+
+    internal static bool CanCreateMapEvent(PartyBase attacker, PartyBase defender, BattleCreationFlags flags)
+    {
+        if (attacker == null || defender == null || ReferenceEquals(attacker, defender) ||
+            attacker.MapEventSide != null || defender.MapEventSide != null) return false;
+
+        if (DefaultMobilePartyAIModelPatches.IsAttackPrevented(
+                attacker.MobileParty,
+                defender.MobileParty))
+            return false;
+
+        if (!WillCreateFieldBattle(attacker, defender, flags)) return true;
+        var attackerMobileParty = attacker.MobileParty;
+        var defenderMobileParty = defender.MobileParty;
+        if (attackerMobileParty?.IsActive != true || defenderMobileParty?.IsActive != true) return false;
+        if (attackerMobileParty.CurrentSettlement == null && defenderMobileParty.CurrentSettlement == null) return true;
+
+        // This quest fights inside its village, with the owner's party still in the settlement.
+        return ContainerProvider.TryResolve<PoachersEncounterHandler>(out var poachers) &&
+            poachers.IsVillageBattle(attackerMobileParty, defenderMobileParty);
+    }
+
+    // Whether an unforced request reaches the land sally-out branch of TryCreateMobileSettlementMapEvent. Port attackers get a blockade battle.
+    internal static bool WillCreateUnforcedSallyOut(PartyBase attacker, PartyBase defender, BattleCreationFlags flags)
+    {
+        return !flags.IsForced && !defender.IsSettlement && IsInBesiegedSettlement(attacker) &&
+            !attacker.MobileParty.IsTargetingPort;
+    }
+
+    private static bool WillCreateFieldBattle(PartyBase attacker, PartyBase defender, BattleCreationFlags flags)
+    {
+        if (flags.ForceRaid || flags.ForceSallyOut || flags.ForceVolunteers || flags.ForceSupplies)
+            return false;
+
+        if (defender.IsSettlement)
+            return false;
+
+        if (flags.IsSallyOutAmbush || flags.ForceBlockadeAttack || flags.ForceBlockadeSallyOutAttack)
+            return false;
+
+        if (IsInBesiegedSettlement(attacker))
+            return false;
+
+        return !defender.IsMobile || defender.MobileParty.BesiegedSettlement == null;
+    }
+
+    private static bool TryCreateForcedMapEvent(
+        PartyBase attacker,
+        PartyBase defender,
+        BattleCreationFlags flags,
+        out MapEvent mapEvent)
+    {
+        mapEvent = null;
+        if (flags.ForceRaid)
+        {
+            mapEvent = RaidEventComponent.CreateRaidEvent(attacker, defender).MapEvent;
+            return true;
+        }
+
+        if (flags.ForceSallyOut)
+        {
+            mapEvent = SiegeSallyOutEventComponent.CreateSiegeSallyOutEvent(attacker, defender).MapEvent;
+            return true;
+        }
+
+        if (flags.ForceVolunteers)
+        {
+            mapEvent = ForceVolunteersEventComponent.CreateForceSuppliesEvent(attacker, defender).MapEvent;
+            return true;
+        }
+
+        if (flags.ForceSupplies)
+        {
+            mapEvent = ForceSuppliesEventComponent.CreateForceSuppliesEvent(attacker, defender).MapEvent;
+            return true;
+        }
+
+        return false;
+    }
+
+    private static MapEvent CreateSettlementMapEvent(
+        PartyBase attacker,
+        PartyBase defender,
+        BattleCreationFlags flags)
+    {
+        if (defender.Settlement.IsFortification)
+            return SiegeAssaultEventComponent.CreateSiegeAssaultMapEvent(attacker, defender).MapEvent;
+
+        if (defender.Settlement.IsVillage)
+            return RaidEventComponent.CreateRaidEvent(attacker, defender).MapEvent;
+
+        if (defender.Settlement.IsHideout)
+            return HideoutEventComponent.CreateHideoutEvent(attacker, defender, flags.ForceHideoutSendTroops).MapEvent;
+
+        Logger.Error(
+            "Proper map event type could not be determined for settlement battle. Attacker={Attacker}, Defender={Defender}",
+            attacker.Name,
+            defender.Name);
+        return null;
+    }
+
+    private static bool TryCreateAmbushOrBlockadeMapEvent(
+        PartyBase attacker,
+        PartyBase defender,
+        BattleCreationFlags flags,
+        out MapEvent mapEvent)
+    {
+        mapEvent = null;
         if (flags.IsSallyOutAmbush)
-            return SiegeAmbushEventComponent.CreateSiegeAmbushEvent(attacker, defender).MapEvent;
+        {
+            mapEvent = SiegeAmbushEventComponent.CreateSiegeAmbushEvent(attacker, defender).MapEvent;
+            return true;
+        }
 
         if (flags.ForceBlockadeAttack)
-            return BlockadeBattleMapEvent.CreateBlockadeBattleMapEvent(attacker, defender, false).MapEvent;
+        {
+            mapEvent = BlockadeBattleEventComponent.CreateBlockadeBattleMapEvent(attacker, defender, false).MapEvent;
+            return true;
+        }
 
         if (flags.ForceBlockadeSallyOutAttack)
-            return BlockadeBattleMapEvent.CreateBlockadeBattleMapEvent(attacker, defender, true).MapEvent;
+        {
+            mapEvent = BlockadeBattleEventComponent.CreateBlockadeBattleMapEvent(attacker, defender, true).MapEvent;
+            return true;
+        }
 
-        if (attacker.IsMobile
-            && attacker.MobileParty.CurrentSettlement != null
-            && attacker.MobileParty.CurrentSettlement.SiegeEvent != null)
+        return false;
+    }
+
+    private static bool IsInBesiegedSettlement(PartyBase party)
+    {
+        return party.IsMobile && party.MobileParty.CurrentSettlement?.SiegeEvent != null;
+    }
+
+    private static bool TryCreateMobileSettlementMapEvent(
+        PartyBase attacker,
+        PartyBase defender,
+        out MapEvent mapEvent)
+    {
+        mapEvent = null;
+        if (IsInBesiegedSettlement(attacker))
         {
             if (attacker.MobileParty.IsTargetingPort)
-                return BlockadeBattleMapEvent.CreateBlockadeBattleMapEvent(attacker, defender, true).MapEvent;
+                mapEvent = BlockadeBattleEventComponent.CreateBlockadeBattleMapEvent(attacker, defender, true).MapEvent;
+            else
+                mapEvent = SiegeSallyOutEventComponent.CreateSiegeSallyOutEvent(attacker, defender).MapEvent;
 
-            return mapEventManager.StartSallyOutMapEvent(attacker, defender);
+            return true;
         }
 
         if (defender.IsMobile && defender.MobileParty.BesiegedSettlement != null)
-            return mapEventManager.StartSiegeOutsideMapEvent(attacker, defender);
+        {
+            mapEvent = SiegeOutsideEventComponent.CreateSiegeOutsideMapEvent(attacker, defender).MapEvent;
+            return true;
+        }
 
-        return FieldBattleEventComponent.CreateFieldBattleEvent(attacker, defender).MapEvent;
+        return false;
+    }
+
+    private static MapEvent CreateFieldBattleEvent(PartyBase attacker, PartyBase defender, MapEventManager mapEventManager)
+    {
+        var mapEvent = new MapEvent();
+        mapEvent.Initialize(
+            attacker,
+            defender,
+            new FieldBattleEventComponent(mapEvent));
+
+        if (!mapEventManager.MapEvents.Contains(mapEvent))
+            mapEventManager.OnMapEventCreated(mapEvent);
+
+        return mapEvent;
     }
 }

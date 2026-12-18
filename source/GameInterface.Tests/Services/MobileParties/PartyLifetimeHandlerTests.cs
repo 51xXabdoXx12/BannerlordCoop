@@ -15,6 +15,8 @@ namespace GameInterface.Tests.Services.MobileParties;
 /// Unit tests for the server send-side of party destruction replication in
 /// <see cref="PartyLifetimeHandler"/>. A party destroyed with a null destroyer (e.g. vanilla
 /// patrol culling) must still be replicated to clients instead of leaving a zombie party behind.
+/// The handler must never publish <see cref="InstanceDestroyed{T}"/> itself: registry teardown is
+/// owned by the MobileParty.RemoveParty postfix, which vanilla runs after the destroy completes.
 /// </summary>
 public class PartyLifetimeHandlerTests
 {
@@ -45,9 +47,8 @@ public class PartyLifetimeHandlerTests
         Assert.Null(sent.VictoriousPartyId);
         Assert.Equal("defeated-1", sent.DefeatedPartyId);
         messageBroker.Verify(
-            b => b.Publish(It.IsAny<object>(),
-                It.Is<InstanceDestroyed<MobileParty>>(m => ReferenceEquals(m.Instance, defeated))),
-            Times.Once);
+            b => b.Publish(It.IsAny<object>(), It.IsAny<InstanceDestroyed<MobileParty>>()),
+            Times.Never);
     }
 
     [Fact]
@@ -65,9 +66,8 @@ public class PartyLifetimeHandlerTests
         Assert.Equal("defeated-1", sent.DefeatedPartyId);
         network.Verify(n => n.SendAll(It.IsAny<IMessage>()), Times.Once);
         messageBroker.Verify(
-            b => b.Publish(It.IsAny<object>(),
-                It.Is<InstanceDestroyed<MobileParty>>(m => ReferenceEquals(m.Instance, defeated))),
-            Times.Once);
+            b => b.Publish(It.IsAny<object>(), It.IsAny<InstanceDestroyed<MobileParty>>()),
+            Times.Never);
     }
 
     [Fact]
@@ -98,15 +98,66 @@ public class PartyLifetimeHandlerTests
         network.Verify(n => n.SendAll(It.IsAny<IMessage>()), Times.Never);
     }
 
+    [Fact]
+    public void Handle_DestroyPartyRequested_ResolvableParties_SendsRequest()
+    {
+        var destroyer = ObjectHelper.SkipConstructor<PartyBase>();
+        var defeated = ObjectHelper.SkipConstructor<MobileParty>();
+        SetupId(destroyer, "destroyer-1");
+        SetupId(defeated, "defeated-1");
+
+        handler.Handle_DestroyPartyRequested(RequestPayload(destroyer, defeated));
+
+        var sent = Assert.IsType<NetworkRequestDestroyParty>(sentMessage!);
+        Assert.Equal("destroyer-1", sent.DestroyerPartyId);
+        Assert.Equal("defeated-1", sent.DefeatedPartyId);
+        network.Verify(n => n.SendAll(It.IsAny<IMessage>()), Times.Once);
+    }
+
+    [Fact]
+    public void Handle_DestroyPartyRequested_UnresolvableDestroyer_DoesNotSend()
+    {
+        var destroyer = ObjectHelper.SkipConstructor<PartyBase>();
+        var defeated = ObjectHelper.SkipConstructor<MobileParty>();
+        SetupId(defeated, "defeated-1");
+        SetupNoId(destroyer);
+
+        handler.Handle_DestroyPartyRequested(RequestPayload(destroyer, defeated));
+
+        Assert.Null(sentMessage);
+        network.Verify(n => n.SendAll(It.IsAny<IMessage>()), Times.Never);
+    }
+
+    [Fact]
+    public void Handle_DestroyPartyRequested_UnresolvableDefeated_DoesNotSend()
+    {
+        var destroyer = ObjectHelper.SkipConstructor<PartyBase>();
+        var defeated = ObjectHelper.SkipConstructor<MobileParty>();
+        SetupId(destroyer, "destroyer-1");
+        SetupNoId(defeated);
+
+        handler.Handle_DestroyPartyRequested(RequestPayload(destroyer, defeated));
+
+        Assert.Null(sentMessage);
+        network.Verify(n => n.SendAll(It.IsAny<IMessage>()), Times.Never);
+    }
+
+    private MessagePayload<DestroyPartyRequested> RequestPayload(PartyBase destroyer, MobileParty defeated) =>
+        new(this, new DestroyPartyRequested(destroyer, defeated));
+
     private MessagePayload<DestroyPartyApplied> Payload(PartyBase? victoriousPartyBase, MobileParty defeated) =>
         new(this, new DestroyPartyApplied(victoriousPartyBase, defeated));
 
-    private void SetupId(object party, string id) =>
+    private void SetupId(object party, string id)
+    {
         objectManager.Setup(o => o.TryGetIdWithLogging(party, out id)).Returns(true);
+        objectManager.Setup(o => o.TryGetId(party, out id)).Returns(true);
+    }
 
     private void SetupNoId(object party)
     {
         string unused = string.Empty;
         objectManager.Setup(o => o.TryGetIdWithLogging(party, out unused)).Returns(false);
+        objectManager.Setup(o => o.TryGetId(party, out unused)).Returns(false);
     }
 }

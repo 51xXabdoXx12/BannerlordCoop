@@ -1,5 +1,4 @@
-﻿using Common;
-using GameInterface.Registry.Auto;
+﻿using GameInterface.Registry.Auto;
 using GameInterface.Services.ObjectManager;
 using HarmonyLib;
 using Serilog;
@@ -9,7 +8,6 @@ using System.Reflection;
 using TaleWorlds.CampaignSystem;
 using TaleWorlds.CampaignSystem.CampaignBehaviors;
 using TaleWorlds.CampaignSystem.CraftingSystem;
-using TaleWorlds.Core;
 
 namespace GameInterface.Services.SiegeEvents;
 internal class CraftingOrderRegistry : AutoRegistryBase<CraftingOrder>
@@ -27,12 +25,12 @@ internal class CraftingOrderRegistry : AutoRegistryBase<CraftingOrder>
     {
         foreach (var townCraftingOrders in Campaign.Current.GetCampaignBehavior<CraftingCampaignBehavior>()._craftingOrders)
         {
-            foreach (var craftingOrder in townCraftingOrders.Value.Slots)
+            var slots = townCraftingOrders.Value.Slots;
+            for (int i = 0; i < slots.Length; i++)
             {
-                if (objectManager.AddNewObject(craftingOrder, out var _) == false)
-                {
-                    Logger.Error($"Unable to register {nameof(CraftingOrder)}");
-                }
+                if (slots[i] == null) continue;
+
+                RegisterExistingObject($"{townCraftingOrders.Key.StringId}_{i}", slots[i]);
             }
         }
     }

@@ -1,4 +1,6 @@
-﻿using Common.PacketHandlers;
+﻿using Common.Network;
+using Common.PacketHandlers;
+using Common.Serialization;
 using Coop.Core.Client;
 using LiteNetLib;
 using System.Net;
@@ -8,12 +10,21 @@ namespace E2E.Tests.Environment.Mock;
 
 public class MockClient : MockNetworkBase, ICoopClient
 {
-    public MockClient(TestNetworkRouter networkOrchestrator, IPacketManager packetManager) :
-        base(networkOrchestrator, packetManager)
+    private readonly TestNetworkRouter networkOrchestrator;
+
+    public MockClient(
+        TestNetworkRouter networkOrchestrator,
+        IPacketManager packetManager,
+        ICommonSerializer serializer,
+        IReliableMessageBatcher<NetPeer> reliableMessageBatcher) :
+        base(networkOrchestrator, packetManager, serializer, reliableMessageBatcher)
     {
+        this.networkOrchestrator = networkOrchestrator;
     }
 
     public Guid ClientId => throw new NotImplementedException();
+
+    public IPEndPoint ServerEndpoint => networkOrchestrator.ServerEndpoint;
 
     public void OnConnectionRequest(ConnectionRequest request)
     {

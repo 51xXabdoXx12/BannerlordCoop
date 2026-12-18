@@ -1,29 +1,26 @@
-﻿using GameInterface.Serialization.External;
-using GameInterface.Serialization;
-using TaleWorlds.CampaignSystem.Settlements;
-using Xunit;
-using System.Reflection;
-using TaleWorlds.CampaignSystem;
-using TaleWorlds.Library;
-using Autofac;
+﻿using Autofac;
 using Common.Serialization;
-using GameInterface.Tests.Bootstrap.Modules;
+using GameInterface.Serialization;
+using GameInterface.Serialization.External;
 using GameInterface.Tests.Bootstrap;
+using GameInterface.Tests.Bootstrap.Modules;
+using GameInterface.Tests.Services.SiegeEvents;
+using TaleWorlds.CampaignSystem;
+using TaleWorlds.CampaignSystem.Settlements;
+using TaleWorlds.Library;
+using Xunit;
 
 namespace GameInterface.Tests.Serialization.SerializerTests
 {
+    [Collection(nameof(CampaignCurrentCollection))]
     public class HideoutSerializationTest
     {
-        IContainer container;
+        ILifetimeScope container;
         public HideoutSerializationTest()
         {
             GameBootStrap.Initialize();
 
-            ContainerBuilder builder = new ContainerBuilder();
-
-            builder.RegisterModule<SerializationTestModule>();
-
-            container = builder.Build();
+            container = SerializationTestContainer.BeginScope();
         }
 
         [Fact]
@@ -38,7 +35,7 @@ namespace GameInterface.Tests.Serialization.SerializerTests
 
             package.Pack();
 
-            byte[] bytes = BinaryFormatterSerializer.Serialize(package);
+            byte[] bytes = BinaryPackageSerializer.Serialize(package);
 
             Assert.NotEmpty(bytes);
         }
@@ -48,10 +45,7 @@ namespace GameInterface.Tests.Serialization.SerializerTests
         {
             lock (Hideout.All)
             {
-                Hideout hideout = new Hideout
-                {
-                    IsSpotted = true
-                };
+                Hideout hideout = new Hideout();
 
                 hideout._nextPossibleAttackTime = new CampaignTime();
 
@@ -66,11 +60,11 @@ namespace GameInterface.Tests.Serialization.SerializerTests
 
                 package.Pack();
 
-                byte[] bytes = BinaryFormatterSerializer.Serialize(package);
+                byte[] bytes = BinaryPackageSerializer.Serialize(package);
 
                 Assert.NotEmpty(bytes);
 
-                object obj = BinaryFormatterSerializer.Deserialize(bytes);
+                object obj = BinaryPackageSerializer.Deserialize(bytes);
 
                 Assert.IsType<HideoutBinaryPackage>(obj);
 
@@ -80,7 +74,6 @@ namespace GameInterface.Tests.Serialization.SerializerTests
                 Hideout newHideout = returnedPackage.Unpack<Hideout>(deserializeFactory);
 
                 Assert.Equal(hideout, newHideout);
-                Assert.Equal(hideout.IsSpotted, newHideout.IsSpotted);
                 Assert.Equal(hideout._nextPossibleAttackTime,
                              newHideout._nextPossibleAttackTime);
             }

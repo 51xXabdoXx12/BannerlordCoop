@@ -1,13 +1,8 @@
 using Common.Logging;
 using GameInterface.AutoSync;
-using GameInterface.DynamicSync;
-using GameInterface.Registry.Auto;
-using GameInterface.Services.SiegeStrategies;
 using HarmonyLib;
 using Serilog;
-using TaleWorlds.CampaignSystem;
 using TaleWorlds.CampaignSystem.Siege;
-using TaleWorlds.ObjectSystem;
 
 namespace GameInterface.Services.SiegeEvents;
 
@@ -15,14 +10,16 @@ namespace GameInterface.Services.SiegeEvents;
 /// <summary>
 /// Configures AutoSync for SiegeEvent
 /// </summary>
-internal class SiegeEventSync : IDynamicSync
+internal class SiegeEventSync : IAutoSync
 {
     static readonly ILogger Logger = LogManager.GetLogger<SiegeEventSync>();
-    public SiegeEventSync(DynamicSyncRegistry autoSyncBuilder)
+    public SiegeEventSync(AutoSyncRegistry autoSyncBuilder)
 	{
         // Fields
-        //autoSyncBuilder.AddField(AccessTools.Field(typeof(SiegeEvent), nameof(SiegeEvent.BesiegedSettlement)));// WARNING: BesiegedSettlement is a public field, for AutoSync to work you must also add any methods outside declaring class that change its value
-		//autoSyncBuilder.AddField(AccessTools.Field(typeof(SiegeEvent), nameof(SiegeEvent.BesiegerCamp)));// WARNING: BesiegerCamp is a public field, for AutoSync to work you must also add any methods outside declaring class that change its value
+        // Both are readonly and only written by the SiegeEvent ctor, which the AutoSync transpiler
+        // patches, so client shells get them filled without a hand-written message.
+        autoSyncBuilder.AddField(AccessTools.Field(typeof(SiegeEvent), nameof(SiegeEvent.BesiegedSettlement)));
+        autoSyncBuilder.AddField(AccessTools.Field(typeof(SiegeEvent), nameof(SiegeEvent.BesiegerCamp)));
 		autoSyncBuilder.AddField(AccessTools.Field(typeof(SiegeEvent), nameof(SiegeEvent._isBesiegerDefeated)));
 
 		// Properties

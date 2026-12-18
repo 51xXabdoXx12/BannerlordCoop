@@ -1,22 +1,35 @@
-using Common;
+﻿using Common;
 using Common.Logging;
 using Common.Messaging;
 using Common.Network;
+using Common.Util;
+using GameInterface.Services.BloodFeuds;
+using GameInterface.Services.BloodFeuds.Interfaces;
+using GameInterface.Services.Heroes;
+using GameInterface.Services.Heroes.Extensions;
 using GameInterface.Services.MapEventParties.Messages;
+using GameInterface.Services.MapEvents;
+using GameInterface.Services.MapEvents.Messages;
+using GameInterface.Services.MapEvents.Messages.Leave;
+using GameInterface.Services.MobilePartyAIs.Patches;
 using GameInterface.Services.MobileParties.Extensions;
 using GameInterface.Services.ObjectManager;
+using GameInterface.Services.PartyVisuals.Interfaces;
 using GameInterface.Services.PlayerCaptivityService.Messages;
 using GameInterface.Services.Players;
+using GameInterface.Services.TroopRosters.Messages;
 using Helpers;
 using LiteNetLib;
 using Serilog;
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using TaleWorlds.CampaignSystem;
 using TaleWorlds.CampaignSystem.Actions;
 using TaleWorlds.CampaignSystem.CharacterDevelopment;
 using TaleWorlds.CampaignSystem.MapEvents;
 using TaleWorlds.CampaignSystem.Party;
+using TaleWorlds.CampaignSystem.Roster;
 using TaleWorlds.Core;
 using TaleWorlds.Localization;
 
@@ -32,6 +45,10 @@ namespace GameInterface.Services.PlayerCaptivityService.Handlers;
 /// the server, which then captures the player through the normal defeat path.</item>
 /// <item><see cref="NetworkEndPlayerCaptivityAttempted"/> — a client requests release from captivity;
 /// apply it and confirm with <see cref="NetworkPlayerCaptivityEnded"/>.</item>
+/// <item><see cref="NetworkEndCaptivityAttempted"/> — a client chose to release another hero;
+/// apply the release through the authoritative game action.</item>
+/// <item><see cref="NetworkPrisonerLiberationAttempted"/> — a client liberated a prisoner through
+/// the post-battle conversation; apply the vanilla relation reward for that client hero.</item>
 /// <item><see cref="CampaignTick"/> — keep captive players' parties glued to their captor
 /// (the server-side replacement for native <see cref="PlayerCaptivity"/>.Update).</item>
 /// </list>
@@ -44,23 +61,37 @@ internal class PlayerCaptivityServerHandler : IHandler
     private readonly INetwork network;
     private readonly IMessageBroker messageBroker;
     private readonly IPlayerManager playerManager;
+    private readonly ConversationPartyTracker conversationPartyTracker;
+    private readonly IPartyVisualInterface partyVisuals;
+    private readonly IBloodFeudPlayerClanInterface playerClanInterface;
+    private readonly IBloodFeudRules bloodFeudRules;
+    private readonly Dictionary<Hero, Hero> pendingExecutions = new();
 
     public PlayerCaptivityServerHandler(
         IObjectManager objectManager,
         INetwork network,
         IMessageBroker messageBroker,
-        IPlayerManager playerManager)
+        IPlayerManager playerManager,
+        ConversationPartyTracker conversationPartyTracker,
+        IPartyVisualInterface partyVisuals,
+        IBloodFeudPlayerClanInterface playerClanInterface,
+        IBloodFeudRules bloodFeudRules)
     {
         this.objectManager = objectManager;
         this.network = network;
         this.messageBroker = messageBroker;
         this.playerManager = playerManager;
+        this.conversationPartyTracker = conversationPartyTracker;
+        this.partyVisuals = partyVisuals;
+        this.playerClanInterface = playerClanInterface;
+        this.bloodFeudRules = bloodFeudRules;
 
         // ModInformation is evaluated per call (tests flip it per instance), so each handler
         // guards itself instead of gating the subscriptions here.
         messageBroker.Subscribe<PrisonerTaken>(Handle_PrisonerTaken);
         messageBroker.Subscribe<NetworkPlayerSurrendered>(Handle_NetworkPlayerSurrendered);
         messageBroker.Subscribe<NetworkEndPlayerCaptivityAttempted>(Handle_NetworkEndPlayerCaptivityAttempted);
+        messageBroker.Subscribe<NetworkEndCaptivityAttempted>(Handle_NetworkEndCaptivityAttempted);
         messageBroker.Subscribe<PlayerCaptivityEndedByServer>(Handle_PlayerCaptivityEndedByServer);
         messageBroker.Subscribe<CampaignTick>(Handle_CampaignTick);
     }
@@ -70,6 +101,7 @@ internal class PlayerCaptivityServerHandler : IHandler
         messageBroker.Unsubscribe<PrisonerTaken>(Handle_PrisonerTaken);
         messageBroker.Unsubscribe<NetworkPlayerSurrendered>(Handle_NetworkPlayerSurrendered);
         messageBroker.Unsubscribe<NetworkEndPlayerCaptivityAttempted>(Handle_NetworkEndPlayerCaptivityAttempted);
+        messageBroker.Unsubscribe<NetworkEndCaptivityAttempted>(Handle_NetworkEndCaptivityAttempted);
         messageBroker.Unsubscribe<PlayerCaptivityEndedByServer>(Handle_PlayerCaptivityEndedByServer);
         messageBroker.Unsubscribe<CampaignTick>(Handle_CampaignTick);
     }
@@ -79,9 +111,11 @@ internal class PlayerCaptivityServerHandler : IHandler
     /// applied with patches live (hero state → Prisoner, member-roster removal, prison-roster add —
     /// each replicating to the clients as its own message, with
     /// <see cref="Hero.PartyBelongedToAsPrisoner"/> auto-synced). Only the coop-specific extras happen
-    /// here: the player party's remaining troops are forfeited so native
-    /// <see cref="MapEvent.CaptureDefeatedPartyMembers"/> cannot re-process or scatter them, and the
-    /// party is parked until captivity ends.
+    /// here: the player party's surviving companion heroes and remaining troops are recorded as prisoners
+    /// of the captor (BR-061), the emptied rosters keep native
+    /// <see cref="MapEvent.CaptureDefeatedPartyMembers"/> from re-processing or scattering them, and the
+    /// party is parked until captivity ends. The park happens first — capturing a companion re-enters this
+    /// handler (see <see cref="CaptureCompanionHeroes"/>), and the IsActive guard is the re-entrancy stop.
     /// </summary>
     private void Handle_PrisonerTaken(MessagePayload<PrisonerTaken> payload)
     {
@@ -97,9 +131,9 @@ internal class PlayerCaptivityServerHandler : IHandler
             hero?.StringId, playerParty?.StringId, payload.What.CapturerParty?.MobileParty?.StringId);
 
         // Only player heroes need coop-specific handling; native TakePrisonerAction covers AI heroes.
-        if (playerParty?.IsPlayerParty() != true)
+        if (hero?.IsPlayerHero() != true || playerParty?.IsPlayerParty() != true)
         {
-            PlayerCaptivityLogger.Debug("Handle_PrisonerTaken: skipping, captured party is not a player party");
+            PlayerCaptivityLogger.Debug("Handle_PrisonerTaken: skipping, captured hero or party is not player-controlled");
             return;
         }
 
@@ -110,44 +144,302 @@ internal class PlayerCaptivityServerHandler : IHandler
             return;
         }
 
-        // Park the now-leaderless player party so native post-battle processing cannot scatter or destroy
-        // it; the captivity-end flow reactivates it. The clears run with patches live: each per-element
-        // removal replicates to the clients, whose rosters have tracked the same sequence of replicated
-        // deltas (the hero's own removal already replicated from the patches-live native capture), so
-        // the indices line up everywhere.
-        playerParty.MemberRoster.Clear();
-        playerParty.PrisonRoster.Clear();
+        // Park the party FIRST: capturing a companion below re-enters this handler through the
+        // TakePrisonerAction postfix (a companion's PartyBelongedTo IS this same player party, so the
+        // prefix snapshots it and the postfix publishes another PrisonerTaken), and the IsActive guard
+        // above is what short-circuits that nested pass — running it before the guard state is set would
+        // double the troop transfer and re-empty the rosters. MobileParty.IsActive is a plain flag with
+        // no native side effects, so parking before the roster work only changes coop-internal ordering;
+        // the captivity-end flow reactivates the party.
         playerParty.IsActive = false;
-        playerParty.ChangePartyLeader(null);
+
+        // A captive's client doesn't finish its encounter until it's released, so the captor would stay held until then
+        ReleaseConversationHold(hero);
+
+        // BR-061: surviving companion heroes riding in the surrendered party become prisoners of the
+        // captor through the same TakePrisonerAction that captured the leader, BEFORE the rosters are
+        // emptied below (which would silently discard them). Each capture runs with patches live, so its
+        // side effects replicate exactly like the leader's did.
+        CaptureCompanionHeroes(playerParty.MemberRoster, payload.What.CapturerParty);
+
+        // BR-061: the surrendered party's remaining troops become prisoners of the captor. Transfer them
+        // into the captor's prison roster BEFORE the rosters are emptied below; the additions run with
+        // patches live, so they replicate to the clients the same way the removals do.
+        TransferTroopsToCaptorPrisonRoster(playerParty.MemberRoster, payload.What.CapturerParty);
+
+        // Empty the parked party's rosters so native post-battle processing cannot scatter or re-process
+        // them. Empty by each element's ACTUAL current count rather than TroopRoster.Clear(): the native
+        // TakePrisonerAction (run by Prefix_CaptureDefeatedPartyMembers) already removed the captured
+        // hero, leaving a depleted element that Clear() subtracts AGAIN, driving the member count to -1
+        // (the live "captured party roster goes negative" bug). Removing by the real count can never fall
+        // below zero. The removals run with patches live, so each replicates to the clients. Note: heroes
+        // the surrendered party itself HELD captive (its prison roster) are discarded here, not
+        // transferred — out of BR-061's scope, which covers the surrendered party's own heroes and troops.
+        EmptyRoster(playerParty.MemberRoster);
+        EmptyRoster(playerParty.PrisonRoster);
+        partyVisuals.RemoveVisual(playerParty);
+        if (playerParty.LeaderHero != null)
+            playerParty.ChangePartyLeader(null);
+
+        RollPlayerExecution(hero, payload.What.CapturerParty);
+
+        // PartyIsVisibleGetterPatch hides the parked party, but its _isVisible never changed, so no visibility event fired
+        partyVisuals.RefreshNameplate(playerParty);
+    }
+
+    private void RollPlayerExecution(Hero hero, PartyBase captor)
+    {
+        var executer = captor?.LeaderHero;
+        if (executer == null) return;
+        var playerClans = playerClanInterface.GroupPlayersByCurrentClan();
+        if (!playerClanInterface.CanBeExecutedAutomatically(playerClans, captor, hero)) return;
+
+        int mercy = executer.GetTraitLevel(DefaultTraits.Mercy);
+        // Against the captured player's clan instead of vanilla's Clan.PlayerClan
+        int relation = executer.Clan.GetRelationWithClan(hero.Clan);
+        bool hasBloodFeud = playerClanInterface.HasBloodFeud(playerClans, hero.Clan, executer.Clan);
+        if (MBRandom.RandomFloat <= bloodFeudRules.PlayerExecutionChance(hasBloodFeud, relation, mercy))
+            pendingExecutions[hero] = executer;
+    }
+
+    // Same release the client's PlayerEncounter.Finish would send through NetworkConversationEnded
+    private void ReleaseConversationHold(Hero playerHero)
+    {
+        if (!playerManager.TryGetPlayer(playerHero, out var player)) return;
+        if (!playerManager.TryGetPeer(player.ControllerId, out var peer)) return;
+
+        ConversationPartyHold.EndEngagement(conversationPartyTracker, peer);
+    }
+
+    /// <summary>
+    /// Takes every surviving companion hero still riding in the surrendered party's member roster prisoner
+    /// (BR-061 "heroes" clause) through the real <see cref="TakePrisonerAction"/> — the same action that
+    /// captured the leader — so each companion gets proper hero captivity state, with the member-roster
+    /// removal, the captor's prison-roster add and the auto-synced <see cref="Hero.PartyBelongedToAsPrisoner"/>
+    /// each replicating to the clients. Wounded companions are still captured; death-marked companions and
+    /// existing prisoners are not captured again.
+    /// MUST run after the party is parked: each capture re-publishes <see cref="PrisonerTaken"/> for this
+    /// same party (the companion's <see cref="Hero.PartyBelongedTo"/> is the player party), and the IsActive
+    /// guard in <see cref="Handle_PrisonerTaken"/> is what short-circuits that nested pass.
+    /// </summary>
+    private static void CaptureCompanionHeroes(TroopRoster memberRoster, PartyBase captor)
+    {
+        if (memberRoster == null || captor == null) return;
+
+        // Snapshot first: each TakePrisonerAction removes its hero's element from this same roster.
+        var companions = new List<Hero>();
+        for (int i = 0; i < memberRoster.Count; i++)
+        {
+            var element = memberRoster.GetElementCopyAtIndex(i);
+            if (element.Character?.IsHero != true) continue;
+
+            // A depleted hero element (e.g. the captured leader's leftover) is not a live member.
+            if (element.Number <= 0) continue;
+
+            var companion = element.Character.HeroObject;
+            // A death mark can precede the final state transition, so aliveness alone is not enough.
+            if (companion == null ||
+                !companion.IsAlive ||
+                companion.DeathMark != KillCharacterAction.KillCharacterActionDetail.None ||
+                companion.IsPrisoner)
+                continue;
+
+            companions.Add(companion);
+        }
+
+        foreach (var companion in companions)
+        {
+            PlayerCaptivityLogger.Debug("CaptureCompanionHeroes: capturing companion {HeroId} for captor {CaptorId}",
+                companion.StringId, captor.MobileParty?.StringId);
+            TakePrisonerAction.Apply(captor, companion);
+        }
+    }
+
+    /// <summary>
+    /// Records the surrendered party's remaining regular troops as prisoners of the captor (BR-061): each
+    /// non-hero member element is added to the captor's prison roster, wounded staying wounded. Heroes are
+    /// excluded — a hero capture must go through <see cref="TakePrisonerAction"/>, which manages the hero
+    /// state a raw roster add would bypass (the leader was captured natively; companions go through
+    /// <see cref="CaptureCompanionHeroes"/>). The subsequent <see cref="EmptyRoster"/> removes the source
+    /// elements, so native post-battle capture finds nothing to double-process.
+    /// </summary>
+    private static void TransferTroopsToCaptorPrisonRoster(TroopRoster memberRoster, PartyBase captor)
+    {
+        if (memberRoster == null || captor?.PrisonRoster == null) return;
+
+        for (int i = 0; i < memberRoster.Count; i++)
+        {
+            var element = memberRoster.GetElementCopyAtIndex(i);
+            if (element.Character == null || element.Character.IsHero) continue;
+
+            int number = Math.Max(element.Number, 0);
+            if (number == 0) continue;
+
+            captor.PrisonRoster.AddToCounts(element.Character, number, false, Math.Max(element.WoundedNumber, 0), 0, true);
+        }
+    }
+
+    /// <summary>
+    /// Empties a roster to exactly zero by removing each element by its actual current count, then dropping the
+    /// depleted entries. Unlike <see cref="TroopRoster.Clear"/>, this can never drive a count negative even when
+    /// an earlier roster mutation left a depleted element behind.
+    /// </summary>
+    private static void EmptyRoster(TroopRoster roster)
+    {
+        if (roster == null) return;
+
+        for (int i = roster.Count - 1; i >= 0; i--)
+        {
+            var element = roster.GetElementCopyAtIndex(i);
+            int removeNumber = Math.Max(element.Number, 0);
+            if (removeNumber > 0 || element.WoundedNumber > 0)
+                roster.AddToCounts(element.Character, -removeNumber, false, -element.WoundedNumber, 0, true);
+        }
+
+        roster.RemoveZeroCounts();
     }
 
     /// <summary>
     /// A client surrendered (its <see cref="TaleWorlds.CampaignSystem.Encounters.PlayerEncounter"/>
-    /// surrender is blocked locally). Resolve the battle on the server; the finalize path then
-    /// captures the player hero through <see cref="MapEvent.CaptureDefeatedPartyMembers"/>.
+    /// surrender is blocked locally). While healthy allies remain on the surrenderer's side, only the
+    /// surrendering party is captured (<see cref="TakePrisonerAction"/> — its postfix drives
+    /// <see cref="Handle_PrisonerTaken"/> for the companions/troops) and removed from the event, and the
+    /// battle continues without it. Only when no other party on the side can still fight does the whole
+    /// side surrender (<see cref="MapEvent.DoSurrender"/> — native semantics), which resolves the battle
+    /// and captures the player hero through the finalize path.
     /// </summary>
     private void Handle_NetworkPlayerSurrendered(MessagePayload<NetworkPlayerSurrendered> payload)
     {
         if (ModInformation.IsClient) return;
 
-        if (!objectManager.TryGetObjectWithLogging(payload.What.MapEventId, out MapEvent mapEvent)) return;
-        if (!objectManager.TryGetObjectWithLogging(payload.What.PlayerParty, out MobileParty playerParty)) return;
-
-        PlayerCaptivityLogger.Debug("Handle_NetworkPlayerSurrendered: applying surrender for party={PartyId} in mapEvent={MapEventId}",
-            playerParty.StringId, payload.What.MapEventId);
-
-        GameLoopRunner.RunOnMainThread(() =>
+        GameThread.RunSafe(() =>
         {
-            try
+            if (!objectManager.TryGetObjectWithLogging(payload.What.MapEventId, out MapEvent mapEvent)) return;
+            if (!objectManager.TryGetObjectWithLogging(payload.What.PlayerParty, out MobileParty playerParty)) return;
+
+            PlayerCaptivityLogger.Debug("Handle_NetworkPlayerSurrendered: applying surrender for party={PartyId} in mapEvent={MapEventId}",
+                playerParty.StringId, payload.What.MapEventId);
+
+            // While a live mission or an auto-resolve simulation owns this event, a surrender would
+            // conclude the battle under the players resolving it — refuse it until the claim releases
+            // (mission instance emptied / event finalized). The client menu already refuses the option
+            // while claimed (BattleModeEncounterOptionsPatch); this is the authoritative backstop for
+            // the race where the claim lands between the client's menu refresh and its click.
+            if (ServerBattleModeArbiter.IsClaimed(payload.What.MapEventId))
             {
-                mapEvent.DoSurrender(playerParty.Party.Side);
-                mapEvent.FinalizeEvent();
+                Logger.Information("[PvPEncounterClose] Refused surrender of {PartyId} in {MapEventId}: the event is claimed by an active mission/simulation",
+                    playerParty.StringId, payload.What.MapEventId ?? "<none>");
+                return;
             }
-            catch (Exception ex)
+
+            if (!objectManager.TryGetIdWithLogging(playerParty.Party, out var surrenderedPartyId)) return;
+
+            // While OTHER parties on the surrenderer's side can still fight, DoSurrender below would end
+            // the battle for all of them (it marks the whole side surrendered and hands the other side
+            // the win). Capture just the surrendering party instead and let the battle continue.
+            var side = playerParty.Party.MapEventSide;
+            var hasHealthyAllies = side != null &&
+                side.Parties.Any(p => p.Party != playerParty.Party && p.Party?.NumberOfHealthyMembers > 0);
+            if (hasHealthyAllies)
             {
-                Logger.Error(ex, "Failed to surrender");
+                ApplyPartialSurrender(mapEvent, playerParty, surrenderedPartyId);
+                return;
             }
-        }, blocking: true);
+
+            var playerPartyIds = MapEventPlayerPartyCollector.CollectPartyIds(mapEvent, objectManager);
+
+            Logger.Information("[PvPEncounterClose] Server sending immediate surrender close: partyIds=[{PartyIds}] surrenderedPartyId={SurrenderedPartyId} mapEventId={MapEventId}",
+                string.Join(",", playerPartyIds),
+                surrenderedPartyId ?? "<none>",
+                payload.What.MapEventId ?? "<none>");
+            PvpEncounterCloseSender.Send(network, playerPartyIds, surrenderedPartyId, payload.What.MapEventId);
+            mapEvent.DoSurrender(playerParty.Party.Side);
+            messageBroker.Publish(this, new MapEventConcluded(payload.What.MapEventId, playerPartyIds, surrenderedPartyId));
+        }, blocking: true, context: nameof(Handle_NetworkPlayerSurrendered));
+    }
+
+    /// <summary>
+    /// Surrenders ONLY <paramref name="playerParty"/> out of a battle its side keeps fighting: the party is
+    /// removed from the event (explicit broadcast — single-party removal does not auto-replicate; applying
+    /// it closes the surrenderer's own encounter menu, see <c>BattleJoinLeaveHandler.ApplyNetworkLeave</c>)
+    /// and its hero is captured by the opposing side's leader as a plain out-of-battle capture. The capture
+    /// runs with patches live, so its side effects replicate and its postfix-published
+    /// <see cref="PrisonerTaken"/> drives <see cref="Handle_PrisonerTaken"/> (park, companions, troop
+    /// transfer); the owning client then enters captivity from the synced state. No
+    /// <see cref="MapEventConcluded"/>: the event lives on for the allies.
+    /// </summary>
+    private void ApplyPartialSurrender(MapEvent mapEvent, MobileParty playerParty, string surrenderedPartyId)
+    {
+        if (!TryGetCaptorForPartialSurrender(mapEvent, playerParty.Party.Side, out var captorParty))
+        {
+            // No enemy party can hold prisoners — the battle is effectively decided and about to resolve
+            // through its own paths; a surrender into a spent side has nothing coherent to do.
+            Logger.Warning("Refused partial surrender of {PartyId}: no opposing party remains to take prisoners", surrenderedPartyId);
+            return;
+        }
+
+        if (!playerManager.TryGetPlayer(playerParty, out var player) || !objectManager.TryGetObject(player.HeroId, out Hero playerHero))
+        {
+            Logger.Error("Refused partial surrender of {PartyId}: no registered player hero resolves for it", surrenderedPartyId);
+            return;
+        }
+
+        Logger.Information("Applying partial surrender: party={PartyId} captor={CaptorId} — healthy allies keep fighting the battle",
+            surrenderedPartyId, captorParty.MobileParty?.StringId ?? "<settlement>");
+
+        // Out of the battle first, so the capture below is a plain out-of-battle capture.
+        playerParty.Party.MapEventSide = null;
+        network.SendAll(new NetworkPartyLeftBattle(surrenderedPartyId, false));
+
+        TakePrisonerAction.Apply(captorParty, playerHero);
+    }
+
+    /// <summary>
+    /// Enemy party to hold a partial surrender's prisoners: the opposing side's leader while it can still
+    /// fight, else the side's first party with healthy members, else the leader regardless. False only when
+    /// no opposing party remains at all.
+    /// </summary>
+    private static bool TryGetCaptorForPartialSurrender(MapEvent mapEvent, BattleSideEnum surrenderingSide, out PartyBase captorParty)
+    {
+        captorParty = null;
+
+        var enemySide = mapEvent.GetMapEventSide(mapEvent.GetOtherSide(surrenderingSide));
+        if (enemySide == null) return false;
+
+        var leader = enemySide.LeaderParty;
+        if (leader != null && leader.NumberOfHealthyMembers > 0)
+        {
+            captorParty = leader;
+            return true;
+        }
+
+        captorParty = enemySide.Parties.FirstOrDefault(p => p.Party?.NumberOfHealthyMembers > 0)?.Party ?? leader;
+        return captorParty != null;
+    }
+
+    /// <summary>
+    /// A client chose to release another hero. Apply the vanilla action on the server so its
+    /// patches and synchronized side effects remain authoritative.
+    /// </summary>
+    private void Handle_NetworkEndCaptivityAttempted(MessagePayload<NetworkEndCaptivityAttempted> payload)
+    {
+        if (ModInformation.IsClient) return;
+
+        var data = payload.What;
+
+        GameThread.RunSafe(() =>
+        {
+            if (!objectManager.TryGetObjectWithLogging<Hero>(data.PrisonerId, out var prisoner)) return;
+            if (!prisoner.IsPrisoner) return;
+
+            Hero facilitator = null;
+            if (data.FacilitatorId != null && !objectManager.TryGetObjectWithLogging(data.FacilitatorId, out facilitator)) return;
+
+            PlayerCaptivityLogger.Debug("Handle_NetworkEndCaptivityAttempted (server): prisoner={HeroId} detail={Detail} facilitator={FacilitatorId}",
+                prisoner.StringId, data.Detail, facilitator?.StringId);
+
+            EndCaptivityAction.ApplyInternal(prisoner, data.Detail, facilitator, data.ShowNotification);
+        }, context: nameof(Handle_NetworkEndCaptivityAttempted));
     }
 
     /// <summary>
@@ -159,26 +451,51 @@ internal class PlayerCaptivityServerHandler : IHandler
     {
         if (ModInformation.IsClient) return;
 
-        if (!objectManager.TryGetObjectWithLogging<Hero>(payload.What.PlayerHeroId, out var playerHero))
-            return;
-        if (!objectManager.TryGetObjectWithLogging<MobileParty>(payload.What.PlayerPartyId, out var playerParty))
-            return;
+        var heroId = payload.What.PlayerHeroId;
+        var partyId = payload.What.PlayerPartyId;
+        var facilitatorId = payload.What.FacilitatorId;
+        var detail = payload.What.Detail;
+        var ransomAmount = payload.What.RansomAmount;
+        var releasePosition = payload.What.PlayerPartyPosition;
+        var peer = payload.Who as NetPeer;
 
-        Hero facilitator = null;
-        if (payload.What.FacilitatorId != null && !objectManager.TryGetObjectWithLogging(payload.What.FacilitatorId, out facilitator))
-            return;
-
-        PlayerCaptivityLogger.Debug("Handle_NetworkEndPlayerCaptivityAttempted (server): hero={HeroId} party={PartyId} detail={Detail} facilitator={FacilitatorId}",
-            playerHero.StringId, playerParty.StringId, payload.What.Detail, facilitator?.StringId);
-
-        ReleasePlayerFromCaptivity(playerHero, playerParty, payload.What.Detail, facilitator, payload.What.PlayerPartyPosition);
-
-        if (payload.What.Detail == EndCaptivityDetail.Ransom && payload.What.RansomAmount!=0)
+        // The release touches party/roster game state the main-thread tick also touches, so defer the
+        // apply to the game loop; resolve the object ids inside the lambda so a deferred create that lands
+        // first is visible, and send the reply inside the lambda after the release runs so the client only
+        // leaves the captivity menus once the server has actually applied it. The client already cleared its
+        // captivity state and waits for that reply without a deadline, so an expired release is queued again.
+        GameThread.RunCleanupSafe(() =>
         {
-            GiveGoldAction.ApplyBetweenCharacters(playerHero, null, payload.What.RansomAmount, false);
-        }
-        var message = new NetworkPlayerCaptivityEnded();
-        network.Send(payload.Who as NetPeer, message);
+            try
+            {
+                if (!playerManager.IsSenderControllingHero(peer, heroId))
+                    return;
+                if (!objectManager.TryGetObjectWithLogging<Hero>(heroId, out var playerHero))
+                    return;
+                if (!objectManager.TryGetObjectWithLogging<MobileParty>(partyId, out var playerParty))
+                    return;
+
+                Hero facilitator = null;
+                if (facilitatorId != null && !objectManager.TryGetObjectWithLogging(facilitatorId, out facilitator))
+                    return;
+
+                PlayerCaptivityLogger.Debug("Handle_NetworkEndPlayerCaptivityAttempted (server): hero={HeroId} party={PartyId} detail={Detail} facilitator={FacilitatorId}",
+                    playerHero.StringId, playerParty.StringId, detail, facilitator?.StringId);
+
+                ReleasePlayerFromCaptivity(playerHero, playerParty, detail, facilitator, releasePosition);
+
+                if (detail == EndCaptivityDetail.Ransom && ransomAmount != 0)
+                {
+                    GiveGoldAction.ApplyBetweenCharacters(playerHero, null, ransomAmount, false);
+                }
+
+                network.Send(peer, new NetworkPlayerCaptivityEnded());
+            }
+            catch (Exception e)
+            {
+                Logger.Error(e, "Failed to apply {Message}", nameof(NetworkEndPlayerCaptivityAttempted));
+            }
+        }, context: nameof(Handle_NetworkEndPlayerCaptivityAttempted));
     }
 
     /// <summary>
@@ -196,7 +513,7 @@ internal class PlayerCaptivityServerHandler : IHandler
         var playerHero = payload.What.PrisonerHero;
         if (playerHero == null) return;
 
-        if (!TryGetPlayerParty(playerHero, out var playerParty))
+        if (!playerManager.TryGetPlayer(playerHero, out var player) || !objectManager.TryGetObject(player.MobilePartyId, out MobileParty playerParty))
         {
             Logger.Error("Could not resolve a player party for released hero {HeroId}; cannot restore it", playerHero.StringId);
             return;
@@ -205,15 +522,19 @@ internal class PlayerCaptivityServerHandler : IHandler
         PlayerCaptivityLogger.Debug("Handle_PlayerCaptivityEndedByServer: hero={HeroId} party={PartyId} detail={Detail}",
             playerHero.StringId, playerParty.StringId, payload.What.Detail);
 
-        // The party was pinned to the captor while captive (Handle_CampaignTick), so its current position is
-        // where the release happens.
-        ReleasePlayerFromCaptivity(playerHero, playerParty, payload.What.Detail, payload.What.Facilitator, playerParty.Position);
+        var captorParty = playerHero.PartyBelongedToAsPrisoner;
+        var releasePosition = payload.What.HasReleasePosition
+            ? payload.What.ReleasePosition
+            : GetReleasePosition(captorParty, playerParty.Position);
+
+        ReleasePlayerFromCaptivity(playerHero, playerParty, payload.What.Detail, payload.What.Facilitator, releasePosition);
     }
 
     /// <summary>
     /// Server-authoritative release of a player (client) hero from captivity, shared by the client-requested
-    /// and server-initiated paths. Restores the deactivated player party to the map and clears the captivity
-    /// state — which auto-syncs to the clients through <see cref="Hero.PartyBelongedToAsPrisoner"/>.
+    /// and server-initiated paths. Restores the party's captivity state and release position, then lets the
+    /// server visibility handler decide whether its synchronized owner is ready for map activation. The cleared
+    /// captivity state auto-syncs to the clients through <see cref="Hero.PartyBelongedToAsPrisoner"/>.
     /// Re-implements native <see cref="PlayerCaptivity"/>.EndCaptivityInternal for a hero that is not this
     /// instance's main hero; the menu/encounter cleanup the native version does happens on the owning client
     /// instead (<see cref="PlayerCaptivityClientHandler"/>).
@@ -258,9 +579,35 @@ internal class PlayerCaptivityServerHandler : IHandler
         // PartyBelongedToAsPrisoner via the engine hook; do this regardless of whether the captor is still
         // active, since a captor defeated in battle may already be inactive. If the roster no longer holds
         // the hero, null it directly so the cleared state still auto-syncs to the owning client.
-        if (captorParty != null && captorParty.PrisonRoster.Contains(playerHero.CharacterObject))
+        if (captorParty != null)
         {
-            captorParty.PrisonRoster.RemoveTroop(playerHero.CharacterObject);
+            var prisonRoster = captorParty.PrisonRoster;
+            int prisonerIndex = prisonRoster.FindIndexOfTroop(playerHero.CharacterObject);
+            // Apply the authoritative cleanup without letting the roster patches publish a conditional
+            // mutation. The explicit identity-keyed tombstone below must be sent even when this element
+            // was already absent on the server but remains stale on one or more clients.
+            using (new AllowedThread())
+            {
+                if (prisonerIndex >= 0)
+                {
+                    if (prisonRoster.GetElementWoundedNumber(prisonerIndex) != 0)
+                    {
+                        prisonRoster.SetElementWoundedNumber(prisonerIndex, 0);
+                    }
+                    prisonRoster.SetElementNumber(prisonerIndex, 0);
+                }
+                // Match the roster-wide cleanup every client applies below, including when the target
+                // player element was already absent but another depleted element remains.
+                prisonRoster.RemoveZeroCounts();
+                prisonRoster.InitializeCachedData();
+            }
+
+            // Publish absolute zeroes regardless of authoritative element presence. A normal Party-screen
+            // release can arrive after another server path removed the roster element while the captor client
+            // still has a stale copy; skipping the tombstone in that state reproduces the ghost prisoner.
+            messageBroker.Publish(this, new ElementWoundedNumberSet(prisonRoster, playerHero.CharacterObject, 0));
+            messageBroker.Publish(this, new ElementNumberSet(prisonRoster, playerHero.CharacterObject, 0));
+            messageBroker.Publish(this, new ZeroCountsRemoved(prisonRoster));
         }
         if (playerHero.PartyBelongedToAsPrisoner != null)
         {
@@ -274,6 +621,10 @@ internal class PlayerCaptivityServerHandler : IHandler
         {
             playerParty.TeleportPartyToOutSideOfEncounterRadius();
         }
+
+        // A parked party doesn't tick, so a landing it started before capture would finish after release and flip it back to sea
+        if (playerParty.IsTransitionInProgress)
+            playerParty.CancelNavigationTransition();
 
         if (captorParty != null && captorParty.IsSettlement)
         {
@@ -293,11 +644,23 @@ internal class PlayerCaptivityServerHandler : IHandler
 
         if (playerHero.IsAlive)
         {
-            playerParty.IsActive = true;
             playerParty.Position = releasePosition;
             playerParty.IgnoreForHours(4);
+            if (captorParty?.MobileParty?.IsActive == true)
+            {
+                // Vanilla protects MainParty from its former captor for 12 hours; apply it to this client party.
+                DefaultMobilePartyAIModelPatches.PreventAttacksUntil(
+                    captorParty.MobileParty,
+                    playerParty,
+                    CampaignTime.HoursFromNow(12));
+            }
             playerParty.Party.SetAsCameraFollowParty();
             playerParty.SetMoveModeHold();
+            // SetMoveModeHold only resets the AI behavior, not the navigation mode, so the freed party
+            // would keep whatever Party-mode target it had at capture (its old captor, or a party that
+            // was destroyed and deserialized to null after a save/reload). Clear it so the released party
+            // actually holds and obeys the player's next move order instead of being stuck or throwing.
+            playerParty.ResetNavigationToHold();
 
             // Native grants the released hero captivity XP through Campaign.Current.PlayerCaptivity,
             // which on the server tracks the host hero — using it here would XP the wrong hero.
@@ -307,34 +670,34 @@ internal class PlayerCaptivityServerHandler : IHandler
                 SkillLevelingManager.OnMainHeroReleasedFromCaptivity(PlayerCaptivity.CaptivityStartTime.ElapsedHoursUntilNow);
             }
 
-            if (!playerParty.IsCurrentlyAtSea)
-            {
-                playerParty.Party.UpdateVisibilityAndInspected(playerParty.Position);
-            }
+            SyncReleasePosition(playerParty, releasePosition);
 
-            // Rebuild the map mesh after the roster/leader/position are restored, so the freed party's map
-            // figure reflects its (re-mounted) state rather than the stale on-foot captive mesh.
+            // The visibility handler keeps offline/loading owners parked and rebuilds the map figure only
+            // after campaign synchronization has completed.
             playerParty.Party.SetVisualAsDirty();
+            messageBroker.Publish(this, new PlayerPartyReleasedFromCaptivity(playerParty));
         }
     }
 
-    /// <summary>
-    /// Resolves the <see cref="MobileParty"/> registered to the player that owns <paramref name="hero"/>.
-    /// </summary>
-    private bool TryGetPlayerParty(Hero hero, out MobileParty playerParty)
+    private CampaignVec2 GetReleasePosition(PartyBase captorParty, CampaignVec2 fallbackPosition)
     {
-        playerParty = null;
+        if (captorParty == null)
+            return fallbackPosition;
 
-        if (!objectManager.TryGetId(hero, out var heroId))
-            return false;
+        if (captorParty.IsSettlement)
+            return captorParty.Settlement.GatePosition;
 
-        foreach (var player in playerManager.Players)
-        {
-            if (player.HeroId == heroId)
-                return objectManager.TryGetObject(player.MobilePartyId, out playerParty);
-        }
+        if (captorParty.IsMobile)
+            return captorParty.MobileParty.Position;
 
-        return false;
+        return captorParty.Position;
+    }
+
+    private void SyncReleasePosition(MobileParty playerParty, CampaignVec2 releasePosition)
+    {
+        if (!objectManager.TryGetIdWithLogging(playerParty, out string playerPartyId)) return;
+
+        network.SendAll(new NetworkPlayerCaptivityReleasePositionSet(playerPartyId, releasePosition));
     }
 
     /// <summary>
@@ -345,6 +708,14 @@ internal class PlayerCaptivityServerHandler : IHandler
     private void Handle_CampaignTick(MessagePayload<CampaignTick> payload)
     {
         if (ModInformation.IsClient) return;
+
+        // Deferred like native OnGameMenuOpened, so the kill doesn't run mid battle capture processing.
+        foreach (var execution in pendingExecutions.ToArray())
+        {
+            pendingExecutions.Remove(execution.Key);
+            if (execution.Key.IsPrisoner)
+                KillCharacterAction.ApplyByExecution(execution.Key, execution.Value);
+        }
 
         foreach (var (hero, mobileParty) in PlayerHeros())
         {

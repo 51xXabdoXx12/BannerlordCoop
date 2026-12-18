@@ -1,41 +1,20 @@
 ﻿using Autofac;
+using Common.Serialization;
 using GameInterface.Serialization;
 using GameInterface.Serialization.Generics;
 using GameInterface.Tests.Bootstrap.Modules;
 using System.Collections.Generic;
 using TaleWorlds.Library;
 using Xunit;
-using Common.Serialization;
 
 namespace GameInterface.Tests.Serialization.SerializerTests
 {
     public class MBReadOnlyListSerializationTest
     {
-        IContainer container;
+        ILifetimeScope container;
         public MBReadOnlyListSerializationTest()
         {
-            ContainerBuilder builder = new ContainerBuilder();
-
-            builder.RegisterModule<SerializationTestModule>();
-
-            container = builder.Build();
-        }
-
-        [Fact]
-        public void MBReadOnlyList_Serialize()
-        {
-            List<int> ints = new List<int> { 1, 2, 3, 4, 5 };
-
-            MBReadOnlyList<int> MBReadOnlyList = new MBReadOnlyList<int>(ints);
-
-            var factory = container.Resolve<IBinaryPackageFactory>();
-            MBReadOnlyListBinaryPackage package = new MBReadOnlyListBinaryPackage(MBReadOnlyList, factory);
-
-            package.Pack();
-
-            byte[] bytes = BinaryFormatterSerializer.Serialize(package);
-
-            Assert.NotEmpty(bytes);
+            container = SerializationTestContainer.BeginScope();
         }
 
         [Fact]
@@ -50,11 +29,11 @@ namespace GameInterface.Tests.Serialization.SerializerTests
 
             package.Pack();
 
-            byte[] bytes = BinaryFormatterSerializer.Serialize(package);
+            byte[] bytes = BinaryPackageSerializer.Serialize(package);
 
             Assert.NotEmpty(bytes);
 
-            object obj = BinaryFormatterSerializer.Deserialize(bytes);
+            object obj = BinaryPackageSerializer.Deserialize(bytes);
 
             Assert.IsType<MBReadOnlyListBinaryPackage>(obj);
 

@@ -1,12 +1,13 @@
-﻿using Common.Logging;
+﻿using Common;
 using Common.Messaging;
 using Common.Network;
+using Common.Network.Coalescing;
 using Common.PacketHandlers;
-using Coop.Core.Client.Services.MobileParties.Packets;
+using Coop.Core.Server.Services.MobileParties.Messages;
 using Coop.Core.Server.Services.MobileParties.Packets;
+using GameInterface.Services.MobileParties.Data;
 using GameInterface.Services.MobileParties.Messages.Behavior;
 using LiteNetLib;
-using Serilog;
 
 namespace Coop.Core.Server.Services.MobileParties.PacketHandlers;
 
@@ -15,21 +16,32 @@ namespace Coop.Core.Server.Services.MobileParties.PacketHandlers;
 /// </summary>
 internal class RequestMobilePartyBehaviorPacketHandler : IPacketHandler
 {
-    private static readonly ILogger Logger = LogManager.GetLogger<RequestMobilePartyBehaviorPacketHandler>();
+    // Coalescer channel for per-party behavior updates; only the latest behavior per party is sent each tick.
+    private const string PartyBehaviorUpdateChannel = "PartyBehaviorUpdate";
+
     public PacketType PacketType => PacketType.RequestUpdatePartyBehavior;
 
     private readonly IPacketManager packetManager;
-    private readonly INetwork network;
+    private readonly ISendCoalescer coalescer;
     private readonly IMessageBroker messageBroker;
+    private readonly INetwork network;
+    private readonly IPartyBehaviorWireMapper wireMapper;
+    private readonly IPartyBehaviorSendTracker sendTracker;
 
     public RequestMobilePartyBehaviorPacketHandler(
         IPacketManager packetManager,
+        ISendCoalescer coalescer,
+        IMessageBroker messageBroker,
         INetwork network,
-        IMessageBroker messageBroker)
+        IPartyBehaviorWireMapper wireMapper,
+        IPartyBehaviorSendTracker sendTracker)
     {
         this.packetManager = packetManager;
-        this.network = network;
+        this.coalescer = coalescer;
         this.messageBroker = messageBroker;
+        this.network = network;
+        this.wireMapper = wireMapper;
+        this.sendTracker = sendTracker;
         packetManager.RegisterPacketHandler(this);
 
         messageBroker.Subscribe<PartyBehaviorUpdated>(Handle_PartyBehaviorUpdated);
@@ -46,15 +58,31 @@ internal class RequestMobilePartyBehaviorPacketHandler : IPacketHandler
     {
         RequestMobilePartyBehaviorPacket convertedPacket = (RequestMobilePartyBehaviorPacket)packet;
 
-        var data = convertedPacket.BehaviorUpdateData;
+        GameThread.RunSafe(() =>
+        {
+            // The owner already applied this order, so the server's reply must not be skipped as a repeat.
+            sendTracker.Forget(convertedPacket.BehaviorUpdateData.MobilePartyId);
 
-        messageBroker.Publish(this, new UpdatePartyBehavior(ref data));
+            if (!wireMapper.TryFromNetwork(convertedPacket.BehaviorUpdateData, out var data)) return;
+
+            messageBroker.Publish(this, new UpdatePartyBehavior(ref data, alreadyOnGameThread: true));
+        }, context: nameof(RequestMobilePartyBehaviorPacketHandler));
     }
 
     private void Handle_PartyBehaviorUpdated(MessagePayload<PartyBehaviorUpdated> payload)
     {
         var data = payload.What.BehaviorUpdateData;
 
-        network.SendAll(new UpdatePartyBehaviorPacket(ref data));
+        if (!wireMapper.TryToNetwork(data, out var networkData)) return;
+
+        // Skip an order clients already have.
+        if (!sendTracker.ShouldSend(networkData)) return;
+
+        // Coalesce per party: repeated behavior changes to one party collapse into a single latest-wins send per tick.
+        var key = new CoalesceKey(PartyBehaviorUpdateChannel, networkData.MobilePartyId);
+        coalescer.Enqueue(key, new LatestWinsPayload(new NetworkUpdatePartyBehavior(networkData)));
+
+        if (data.ForcePosition)
+            coalescer.FlushInstance(key.InstanceId, network);
     }
 }

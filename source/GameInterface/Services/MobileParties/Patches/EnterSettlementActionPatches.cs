@@ -1,6 +1,5 @@
 ﻿using Common;
 using Common.Messaging;
-using Common.Util;
 using GameInterface.Policies;
 using GameInterface.Services.MobileParties.Messages.Behavior;
 using HarmonyLib;
@@ -17,6 +16,7 @@ namespace GameInterface.Services.MobileParties.Patches
         [HarmonyPatch(nameof(EnterSettlementAction.ApplyForParty))]
         private static bool ApplyForPartyPrefix(ref MobileParty mobileParty, ref Settlement settlement)
         {
+            if (mobileParty?.Party?.MapEventSide != null) return false;
             if (mobileParty.CurrentSettlement == settlement) return false;
 
             if (CallOriginalPolicy.IsOriginalAllowed()) return true;
@@ -26,18 +26,5 @@ namespace GameInterface.Services.MobileParties.Patches
 
             return ModInformation.IsServer;
         }
-
-        public static void OverrideApplyForParty(MobileParty mobileParty, Settlement settlement)
-        {
-            GameLoopRunner.RunOnMainThread(() =>
-            {
-                using (new AllowedThread())
-                {
-                    EnterSettlementAction.ApplyForParty(mobileParty, settlement);
-                }
-            }, blocking: true);
-        }
     }
 }
-
-

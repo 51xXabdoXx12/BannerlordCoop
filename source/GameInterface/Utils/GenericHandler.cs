@@ -1,11 +1,11 @@
-﻿using Common.Logging;
+﻿using Common;
+using Common.Logging;
 using Common.Messaging;
 using Common.Network;
 using Common.Util;
 using GameInterface.Services.ObjectManager;
 using GameInterface.Utils.LocalEvents;
 using GameInterface.Utils.NetworkEvents;
-using Newtonsoft.Json.Linq;
 using Serilog;
 using System;
 using System.Collections.Generic;
@@ -20,15 +20,24 @@ namespace GameInterface.Utils
         protected readonly IMessageBroker messageBroker;
         protected readonly IObjectManager objectManager;
         protected readonly INetwork network;
-        protected readonly ILogger Logger = LogManager.GetLogger<THandler>();
+        protected readonly ILogger Logger;
 
         private readonly List<Action> disposeFunctions = new List<Action>();
 
+        // Only touched inside MarshalApply, so always on the game thread
+        private readonly HashSet<uint> failedInstanceIds = new HashSet<uint>();
+
         public GenericHandler(IMessageBroker messageBroker, IObjectManager objectManager, INetwork network)
+            : this(messageBroker, objectManager, network, LogManager.GetLogger<THandler>())
+        {
+        }
+
+        protected GenericHandler(IMessageBroker messageBroker, IObjectManager objectManager, INetwork network, ILogger logger)
         {
             this.messageBroker = messageBroker;
             this.objectManager = objectManager;
             this.network = network;
+            Logger = logger;
         }
 
         /// <summary>
@@ -43,21 +52,21 @@ namespace GameInterface.Utils
             disposeFunctions.Add(() => messageBroker.Unsubscribe(payloadHandler));
         }
 
-        protected void Subscribe<TValue, TMessage>(Action<string, TMessage> messageHandler)
+        protected void Subscribe<TValue, TMessage>(Action<uint, TMessage> messageHandler)
             where TMessage : GenericEvent<TInstance, TValue>
         {
             Action<MessagePayload<TMessage>> payloadHandler = (payload) =>
             {
                 var data = payload.What;
 
-                if (!objectManager.TryGetIdWithLogging(data.Instance, out string instanceId)) return;
+                if (!objectManager.TryGetHandleWithLogging(data.Instance, out var instanceId)) return;
 
                 messageHandler(instanceId, data);
             };
             messageBroker.Subscribe(payloadHandler);
             disposeFunctions.Add(() => messageBroker.Unsubscribe(payloadHandler));
         }
-        protected void SubscribeGenericReference<TValue, TMessage, TNetworkMessage>()
+        protected void SubscribeGenericReference<TValue, TMessage, TNetworkMessage>(Predicate<TValue> skipUnregisteredValue = null)
             where TMessage : GenericEvent<TInstance, TValue>
             where TNetworkMessage : GenericNetworkReferenceEvent<TInstance, TValue>
         {
@@ -67,10 +76,12 @@ namespace GameInterface.Utils
             Action<MessagePayload<TMessage>> payloadHandler = (payload) =>
             {
                 var data = payload.What;
-                if (!objectManager.TryGetIdWithLogging(data.Instance, out string instanceId)) return;
+                if (!objectManager.TryGetHandleWithLogging(data.Instance, out var instanceId)) return;
 
-                string valueId = null;
-                if (data.Value != null && !objectManager.TryGetIdWithLogging(data.Value, out valueId)) return;
+                uint valueId = 0;
+                if (data.Value != null && skipUnregisteredValue?.Invoke(data.Value) == true
+                    && !objectManager.TryGetHandle(data.Value, out _)) return;
+                if (data.Value != null && !objectManager.TryGetHandleWithLogging(data.Value, out valueId)) return;
 
                 network.SendAll((TNetworkMessage)ctor.Invoke(new object[] { instanceId, valueId }));
             };
@@ -84,19 +95,21 @@ namespace GameInterface.Utils
             Action<MessagePayload<TMessage>> payloadHandler = (payload) =>
             {
                 var data = payload.What;
-                if (!objectManager.TryGetObjectWithLogging(data.InstanceId, out TInstance instance)) return;
 
-                try
+                MarshalApply(() =>
                 {
-                    using (new AllowedThread())
+                    if (!objectManager.TryGetObjectWithLogging(data.InstanceId, out TInstance instance)) return;
+
+                    try
                     {
                         messageHandler(instance, data);
                     }
-                }
-                catch (Exception ex)
-                {
-                    Logger.Error(ex, "Failed to run message handler");
-                }
+                    catch
+                    {
+                        LogFirstFailure(data.InstanceId, instance, data);
+                        throw;
+                    }
+                });
             };
             messageBroker.Subscribe(payloadHandler);
             disposeFunctions.Add(() => messageBroker.Unsubscribe(payloadHandler));
@@ -108,25 +121,55 @@ namespace GameInterface.Utils
             Action<MessagePayload<TMessage>> payloadHandler = (payload) =>
             {
                 var data = payload.What;
-                if (!objectManager.TryGetObjectWithLogging(data.InstanceId, out TInstance instance)) return;
 
-                TValue value = null;
-                if (data.ValueId != null && !objectManager.TryGetObjectWithLogging(data.ValueId, out value)) return;
-
-                try
+                MarshalApply(() =>
                 {
-                    using (new AllowedThread())
+                    if (!objectManager.TryGetObjectWithLogging(data.InstanceId, out TInstance instance)) return;
+
+                    TValue value = null;
+                    if (data.ValueId != 0 && !objectManager.TryGetObjectWithLogging(data.ValueId, out value)) return;
+
+                    try
                     {
                         messageHandler(instance, value, data);
                     }
-                }
-                catch (Exception ex)
-                {
-                    Logger.Error(ex, "Failed to run message handler");
-                }
+                    catch
+                    {
+                        LogFirstFailure(data.InstanceId, instance, data);
+                        throw;
+                    }
+                });
             };
             messageBroker.Subscribe(payloadHandler);
             disposeFunctions.Add(() => messageBroker.Unsubscribe(payloadHandler));
+        }
+
+        /// <summary>
+        /// Marshals a received apply onto the game-loop thread inside an <see cref="AllowedThread"/>
+        /// scope, so the re-run vanilla setter does not race the game loop or re-trigger the patches.
+        /// Resolve object ids INSIDE the supplied action so the lookups run in queue order with the
+        /// marshaled AutoRegistry destroy — an apply for an already-destroyed object resolves nothing
+        /// and is dropped.
+        /// </summary>
+        protected void MarshalApply(Action apply)
+        {
+            GameThread.RunSafe(() =>
+            {
+                using (new AllowedThread())
+                {
+                    apply();
+                }
+            }, context: typeof(THandler).Name);
+        }
+
+        // The game thread error only names the handler, so name the object once, the first time one of its applies fails
+        private void LogFirstFailure(uint instanceId, TInstance instance, object message)
+        {
+            if (!failedInstanceIds.Add(instanceId)) return;
+
+            objectManager.TryGetId(instance, out var stringId);
+            Logger.Error("Failed to apply {Message} to {Type} {StringId} with handle {Handle}",
+                message.GetType().Name, typeof(TInstance).Name, stringId, instanceId);
         }
 
         public void Dispose()

@@ -1,11 +1,11 @@
-﻿using System;
+﻿using Common.Extensions;
+using Common.Logging;
+using Serilog;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.Serialization;
-using Common.Extensions;
-using Common.Logging;
-using Serilog;
 using TaleWorlds.ObjectSystem;
 
 namespace GameInterface.Serialization
@@ -32,8 +32,7 @@ namespace GameInterface.Serialization
         [NonSerialized]
         protected T Object;
 
-        [NonSerialized]
-        protected ILogger Logger = LogManager.GetLogger<BinaryPackageBase<T>>();
+        protected static readonly ILogger Logger = LogManager.GetLogger<BinaryPackageBase<T>>();
 
         [field: NonSerialized]
         public IBinaryPackageFactory BinaryPackageFactory
@@ -91,7 +90,7 @@ namespace GameInterface.Serialization
 
             foreach (string fieldName in StoredFields.Keys)
             {
-                var field = fields.FirstOrDefault(f => f.Name.Equals(fieldName));
+                if (!FieldSkewLog.TryGetField(Logger, type, fields, fieldName, out var field)) continue;
 
                 if (type.IsValueType)
                 {

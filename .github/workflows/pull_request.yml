@@ -2,6 +2,7 @@ name: Build and Test
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
 
 # Cancel superseded runs when a PR is updated
 concurrency:
@@ -10,25 +11,51 @@ concurrency:
 
 env:
   NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
+  # The CI image holds the game assemblies here; build and test steps resolve them through BANNERLORD_DIR.
+  BANNERLORD_DIR: /home/mb2
 
+# Use the event's merge commit in every job so scripts, sources, and build artifacts
+# match the workflow, even when the PR branch is behind development.
 jobs:
+  nightly-publish-guard:
+    name: Nightly publish guard
+    runs-on: windows-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Test scheduled nightly publication decisions
+        shell: pwsh
+        run: ./.github/scripts/test-nightly-publish-guard.ps1
+
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     if: ${{ !github.event.pull_request.draft }}
 
+    permissions:
+      contents: read
+      packages: read
+
     container:
-      image: garrettluskey/bannerlordcoop:latest
+      image: ghcr.io/bannerlord-coop-team/bannerlordcoop:v1.5.7
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Link Game Assemblies Folder
-        run: ln -s /home/mb2 mb2
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
 
       - name: Cache NuGet Packages
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ github.workspace }}/.nuget/packages
           key: nuget-${{ runner.os }}-${{ hashFiles('source/**/*.csproj') }}
@@ -44,7 +71,7 @@ jobs:
         run: dotnet build CoopTests.slnf -c Release
 
       - name: Upload Build Output
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: build-output
           path: source/*/bin/**
@@ -56,18 +83,24 @@ jobs:
     timeout-minutes: 30
     needs: build
 
+    permissions:
+      contents: read
+      packages: read
+
     container:
-      image: garrettluskey/bannerlordcoop:latest
+      image: ghcr.io/bannerlord-coop-team/bannerlordcoop:v1.5.7
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Link Game Assemblies Folder
-        run: ln -s /home/mb2 mb2
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
 
       - name: Cache NuGet Packages
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ github.workspace }}/.nuget/packages
           key: nuget-${{ runner.os }}-${{ hashFiles('source/**/*.csproj') }}
@@ -75,17 +108,97 @@ jobs:
             nuget-${{ runner.os }}-
 
       - name: Download Build Output
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: build-output
           path: source
 
       # Restore recreates the NuGet assets (obj/) that --no-build project evaluation needs;
       # the binaries under bin/ come from the build job's artifact, so nothing is recompiled.
-      - name: Restore
+      - name: Restore Test Assets
         working-directory: source
         run: dotnet restore CoopTests.slnf
 
       - name: Run Unit Tests
         working-directory: source
-        run: dotnet test CoopTests.slnf -c Release --no-build --consoleLoggerParameters:ErrorsOnly
+        run: dotnet test CoopUnitTests.slnf -c Release --no-build --no-restore --consoleLoggerParameters:ErrorsOnly
+
+  verification-harness:
+    name: Verification plan and local harness profiles
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [test, e2e]
+    if: ${{ !github.event.pull_request.draft }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.sha }}
+
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.300
+
+      - name: Generate plan and run repository-owned profiles
+        run: bash .github/scripts/run-verification-plan.sh '${{ github.event.pull_request.base.sha }}' artifacts/verification-plan
+
+      - name: Upload verification plan and evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: verification-plan
+          path: artifacts/verification-plan/**
+          retention-days: 14
+          if-no-files-found: error
+
+  e2e:
+    name: E2E Tests (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+
+    permissions:
+      contents: read
+      packages: read
+
+    container:
+      image: ghcr.io/bannerlord-coop-team/bannerlordcoop:v1.5.7
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Download Build Output
+        uses: actions/download-artifact@v8
+        with:
+          name: build-output
+          path: source
+
+      # The shard script runs the built E2E.Tests.dll directly, so it needs no NuGet restore.
+      - name: Run E2E Test Shard
+        working-directory: source
+        run: sh ../.github/scripts/run-e2e-shard.sh "${{ matrix.shard }}" "${{ strategy.job-total }}"
+
+  e2e-result:
+    name: E2E Tests
+    needs: [build, e2e]
+    # always() lets a failed or skipped shard fail this required check.
+    if: ${{ always() && needs.build.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require every shard to pass
+        run: test "${{ needs.e2e.result }}" = "success"

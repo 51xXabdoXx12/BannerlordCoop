@@ -6,7 +6,6 @@ using GameInterface.Policies;
 using GameInterface.Services.Settlements.Messages;
 using HarmonyLib;
 using Serilog;
-using System;
 using TaleWorlds.CampaignSystem.Party;
 using TaleWorlds.CampaignSystem.Settlements;
 
@@ -76,14 +75,19 @@ public class MobilePartyCachePatch
 
     internal static void RunMobileParty(Settlement settlement, MobileParty party, bool AddMobileParty)
     {
-        GameLoopRunner.RunOnMainThread(() =>
+        GameThread.Run(() =>
         {
             using (new AllowedThread())
             {
                 if (AddMobileParty)
                 {
-                    settlement._partiesCache.Add(party);
-                } 
+                    // The client also gets this membership through the CurrentSettlement AutoSync, so
+                    // guard the Add like vanilla AddMobileParty does, otherwise the party double-lists.
+                    if (!settlement._partiesCache.Contains(party))
+                    {
+                        settlement._partiesCache.Add(party);
+                    }
+                }
                 else
                 {
                     settlement._partiesCache.Remove(party);

@@ -1,59 +1,24 @@
 ﻿using Autofac;
+using Common.Serialization;
 using GameInterface.Serialization;
 using GameInterface.Serialization.External;
 using GameInterface.Tests.Bootstrap;
 using GameInterface.Tests.Bootstrap.Modules;
-using System.Reflection;
 using TaleWorlds.Core;
 using TaleWorlds.Localization;
 using TaleWorlds.ObjectSystem;
 using Xunit;
-using Common.Serialization;
 
 namespace GameInterface.Tests.Serialization.SerializerTests
 {
     public class WeaponDesignSerializationTest
     {
-        IContainer container;
+        ILifetimeScope container;
         public WeaponDesignSerializationTest()
         {
             GameBootStrap.Initialize();
 
-            ContainerBuilder builder = new ContainerBuilder();
-
-            builder.RegisterModule<SerializationTestModule>();
-
-            container = builder.Build();
-        }
-
-        [Fact]
-        public void WeaponDesign_Serialize()
-        {
-            WeaponDesignElement[] elements = new WeaponDesignElement[]
-            {
-                WeaponDesignElement.CreateUsablePiece(new CraftingPiece(), 30),
-                WeaponDesignElement.CreateUsablePiece(new CraftingPiece(), 30),
-                WeaponDesignElement.CreateUsablePiece(new CraftingPiece(), 30)
-            };
-
-            PieceData[] buildOrders = new PieceData[]
-            {
-                new PieceData(CraftingPiece.PieceTypes.Blade, 0),
-                new PieceData(CraftingPiece.PieceTypes.Handle, 1)
-            };
-
-            CraftingTemplate craftingTemplate = new CraftingTemplate();
-            craftingTemplate.BuildOrders = buildOrders;
-            WeaponDesign WeaponDesign = new WeaponDesign(craftingTemplate, new TextObject("testValue"), elements);
-
-            var factory = container.Resolve<IBinaryPackageFactory>();
-            WeaponDesignBinaryPackage package = new WeaponDesignBinaryPackage(WeaponDesign, factory);
-
-            package.Pack();
-
-            byte[] bytes = BinaryFormatterSerializer.Serialize(package);
-
-            Assert.NotEmpty(bytes);
+            container = SerializationTestContainer.BeginScope();
         }
 
         [Fact]
@@ -81,11 +46,11 @@ namespace GameInterface.Tests.Serialization.SerializerTests
 
             package.Pack();
 
-            byte[] bytes = BinaryFormatterSerializer.Serialize(package);
+            byte[] bytes = BinaryPackageSerializer.Serialize(package);
 
             Assert.NotEmpty(bytes);
 
-            object obj = BinaryFormatterSerializer.Deserialize(bytes);
+            object obj = BinaryPackageSerializer.Deserialize(bytes);
 
             Assert.IsType<WeaponDesignBinaryPackage>(obj);
 

@@ -1,8 +1,12 @@
-﻿using Common.Logging;
+﻿using Common;
+using Common.Logging;
 using Common.Messaging;
 using Common.Network;
 using GameInterface.Services.Actions.Messages;
+using GameInterface.Services.Clans;
+using GameInterface.Services.Clans.Messages;
 using GameInterface.Services.ObjectManager;
+using GameInterface.Services.Players;
 using Serilog;
 using TaleWorlds.CampaignSystem;
 using TaleWorlds.CampaignSystem.Actions;
@@ -17,15 +21,21 @@ internal class ChangeGovernorHandler : IHandler
     private readonly IMessageBroker messageBroker;
     private readonly IObjectManager objectManager;
     private readonly INetwork network;
+    private readonly IPlayerManager playerManager;
+    private readonly ICoopClanPermissions permissions;
 
     public ChangeGovernorHandler(
         IMessageBroker messageBroker,
         IObjectManager objectManager,
-        INetwork network)
+        INetwork network,
+        IPlayerManager playerManager,
+        ICoopClanPermissions permissions)
     {
         this.messageBroker = messageBroker;
         this.objectManager = objectManager;
         this.network = network;
+        this.playerManager = playerManager;
+        this.permissions = permissions;
 
         messageBroker.Subscribe<GovernorChanged>(Handle_GovernorChanged);
         messageBroker.Subscribe<ChangeGovernor>(Handle_ChangeGovernor);
@@ -52,10 +62,18 @@ internal class ChangeGovernorHandler : IHandler
 
     private void Handle_ChangeGovernor(MessagePayload<ChangeGovernor> obj)
     {
-        if (!objectManager.TryGetObjectWithLogging<Town>(obj.What.FortificationId, out var fortification)) return;
-        if (!objectManager.TryGetObjectWithLogging<Hero>(obj.What.GovernorId, out var governor)) return;
+        var data = obj.What;
 
-        ChangeGovernorAction.ApplyInternal(fortification, governor);
+        GameThread.RunSafe(() =>
+        {
+            if (!objectManager.TryGetObjectWithLogging<Town>(data.FortificationId, out var fortification)) return;
+            if (!objectManager.TryGetObjectWithLogging<Hero>(data.GovernorId, out var governor)) return;
+            if (ModInformation.IsServer && !CanSenderManageClan(obj.Who, fortification.OwnerClan)) return;
+
+            ChangeGovernorAction.ApplyInternal(fortification, governor);
+
+            messageBroker.Publish(this, new ClanManagementChanged(governor.Clan, ClanManagementRefresh.Members));
+        });
     }
 
     private void Handle_GovernorRemoved(MessagePayload<GovernorRemoved> obj)
@@ -68,8 +86,30 @@ internal class ChangeGovernorHandler : IHandler
 
     private void Handle_RemoveGovernor(MessagePayload<RemoveGovernor> obj)
     {
-        if (!objectManager.TryGetObjectWithLogging<Hero>(obj.What.GovernorId, out var governor)) return;
+        var data = obj.What;
 
-        ChangeGovernorAction.ApplyGiveUpInternal(governor);
+        GameThread.RunSafe(() =>
+        {
+            if (!objectManager.TryGetObjectWithLogging<Hero>(data.GovernorId, out var governor)) return;
+            if (ModInformation.IsServer &&
+                (governor.GovernorOf == null || !CanSenderManageClan(obj.Who, governor.GovernorOf.OwnerClan))) return;
+
+            ChangeGovernorAction.ApplyGiveUpInternal(governor);
+
+            messageBroker.Publish(this, new ClanManagementChanged(governor.Clan, ClanManagementRefresh.Members));
+        });
+    }
+
+    private bool CanSenderManageClan(object sender, Clan clan)
+    {
+        if (!playerManager.TryGetSenderHero(sender, out var hero))
+        {
+            Logger.Warning("Ignoring a governor change for clan {ClanId} from a peer whose hero could not be found", clan?.StringId);
+            return false;
+        }
+        if (permissions.CanManageClan(hero, clan)) return true;
+
+        Logger.Warning("Ignoring a governor change for clan {ClanId} from a peer that does not lead it", clan?.StringId);
+        return false;
     }
 }

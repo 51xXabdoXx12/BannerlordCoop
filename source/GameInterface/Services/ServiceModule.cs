@@ -1,9 +1,13 @@
 ﻿using Autofac;
 using Common.Audit;
-using Common.Extensions;
 using Common.Logging;
 using Common.Messaging;
 using Common.Util;
+using GameInterface.Services.Alleys.Handlers;
+using GameInterface.Services.Locations.Conversations;
+#if DEBUG
+using GameInterface.Services.Tournaments.Handlers;
+#endif
 using Serilog;
 using System;
 using System.Collections.Generic;
@@ -19,17 +23,49 @@ internal class ServiceModule : Module
 
     protected override void Load(ContainerBuilder builder)
     {
-        foreach (var type in GetHandlers())
+        foreach (var type in GetHandlers().Where(t => GameInterfaceModule.ShouldRegister(t)))
         {
-            builder.RegisterType(type).AsSelf().InstancePerLifetimeScope().AutoActivate();
+            if (type == typeof(LocationConversationTracker))
+            {
+                builder.RegisterType<LocationConversationTracker>()
+                    .AsSelf()
+                    .As<ILocationConversationTracker>()
+                    .SingleInstance()
+                    .AutoActivate();
+                continue;
+            }
+
+            if (type == typeof(AlleyHandler))
+            {
+                builder.RegisterType<AlleyHandler>()
+                    .AsSelf()
+                    .As<IAlleyAttacks>()
+                    .SingleInstance()
+                    .AutoActivate();
+                continue;
+            }
+
+#if DEBUG
+            if (type == typeof(TournamentSessionHandler))
+            {
+                builder.RegisterType<TournamentSessionHandler>()
+                    .AsSelf()
+                    .As<ITournamentMatchSimulation>()
+                    .SingleInstance()
+                    .AutoActivate();
+                continue;
+            }
+#endif
+
+            builder.RegisterType(type).AsSelf().SingleInstance().AutoActivate();
         }
 
         foreach (var type in GetAuditors())
         {
-            builder.RegisterType(type).AsSelf().InstancePerLifetimeScope().AutoActivate();
+            builder.RegisterType(type).AsSelf().SingleInstance().AutoActivate();
         }
 
-        foreach (var type in GetGameAbstractions())
+        foreach (var type in GetGameAbstractions().Where(t => GameInterfaceModule.ShouldRegister(t)))
         {
             var interfaceToRegister = type.GetInterfaces().SingleOrDefault(
                 i => typeof(IGameAbstraction).IsAssignableFrom(i) &&
@@ -39,7 +75,7 @@ internal class ServiceModule : Module
             {
                 Logger.Verbose("Registering {type} GameInterface Service", type.Name);
 
-                builder.RegisterType(type).As(interfaceToRegister).InstancePerLifetimeScope();
+                builder.RegisterType(type).As(interfaceToRegister).SingleInstance();
             }
             else
             {
@@ -57,23 +93,24 @@ internal class ServiceModule : Module
         var handlers = InterfaceCollector.GetInterfaces<IHandler>(NAMESPACE);
 
         // When dynamic sync generates its code at runtime, the generated handlers are created by
-        // DynamicSyncPatcher.BindHandlers and must NOT also be activated by the container: the
-        // "DynamicSync" namespace scan covers every loaded assembly, so any container built after
+        // AutoSyncPatcher.BindHandlers and must NOT also be activated by the container: the
+        // "AutoSync" namespace scan covers every loaded assembly, so any container built after
         // the runtime assembly exists (a second test environment, or rejoining coop in the same
         // process) would construct a second handler per type and every synced message would be
         // applied twice. Only when running from the compiled export (generation disabled) is the
         // container the sole owner of the generated handlers.
-        if (DynamicSync.DynamicSyncConfiguration.Enabled)
+        if (AutoSync.AutoSyncConfiguration.Enabled)
             return handlers;
 
-        return handlers.Concat(InterfaceCollector.GetInterfaces<IHandler>("DynamicSync"));
+        return handlers.Concat(InterfaceCollector.GetInterfaces<IHandler>("AutoSync"));
     }
 
     // Namespace is needed to separate client and server handlers being registered with DI
     private IEnumerable<Type> GetGameAbstractions() => InterfaceCollector.GetInterfaces<IGameAbstraction>(NAMESPACE);
 
     // Namespace is needed to separate client and server handlers being registered with DI
-    private IEnumerable<Type> GetAuditors() => InterfaceCollector.GetInterfaces<IAuditor>(NAMESPACE);
+    private IEnumerable<Type> GetAuditors() =>
+        InterfaceCollector.GetInterfaces<IAuditor>(NAMESPACE);
 
     
 }

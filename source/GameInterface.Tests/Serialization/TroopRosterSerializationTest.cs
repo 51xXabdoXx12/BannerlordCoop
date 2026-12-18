@@ -1,10 +1,9 @@
 ﻿using Autofac;
+using Common.Serialization;
 using GameInterface.Serialization;
 using GameInterface.Serialization.External;
 using GameInterface.Tests.Bootstrap.Modules;
-using System.Reflection;
 using System.Runtime.Serialization;
-using Common.Serialization;
 using TaleWorlds.CampaignSystem;
 using TaleWorlds.CampaignSystem.Party;
 using TaleWorlds.CampaignSystem.Roster;
@@ -14,30 +13,10 @@ namespace GameInterface.Tests.Serialization.SerializerTests
 {
     public class TroopRosterSerializationTest
     {
-        IContainer container;
+        ILifetimeScope container;
         public TroopRosterSerializationTest()
         {
-            ContainerBuilder builder = new ContainerBuilder();
-
-            builder.RegisterModule<SerializationTestModule>();
-
-            container = builder.Build();
-        }
-
-        [Fact]
-        public void TroopRoster_Serialize()
-        {
-            PartyBase partybase = (PartyBase)FormatterServices.GetUninitializedObject(typeof(PartyBase));
-            TroopRoster TroopRoster = new TroopRoster(partybase);
-
-            var factory = container.Resolve<IBinaryPackageFactory>();
-            TroopRosterBinaryPackage package = new TroopRosterBinaryPackage(TroopRoster, factory);
-
-            package.Pack();
-
-            byte[] bytes = BinaryFormatterSerializer.Serialize(package);
-
-            Assert.NotEmpty(bytes);
+            container = SerializationTestContainer.BeginScope();
         }
 
         [Fact]
@@ -79,11 +58,11 @@ namespace GameInterface.Tests.Serialization.SerializerTests
 
             package.Pack();
 
-            byte[] bytes = BinaryFormatterSerializer.Serialize(package);
+            byte[] bytes = BinaryPackageSerializer.Serialize(package);
 
             Assert.NotEmpty(bytes);
 
-            object obj = BinaryFormatterSerializer.Deserialize(bytes);
+            object obj = BinaryPackageSerializer.Deserialize(bytes);
 
             Assert.IsType<TroopRosterBinaryPackage>(obj);
 

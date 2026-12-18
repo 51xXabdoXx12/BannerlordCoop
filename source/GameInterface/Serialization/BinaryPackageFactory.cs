@@ -1,5 +1,6 @@
 ﻿using Common.Extensions;
 using GameInterface.Serialization.Native;
+using GameInterface.Services.ItemObjects;
 using GameInterface.Services.ObjectManager;
 using System;
 using System.Collections.Generic;
@@ -11,6 +12,8 @@ namespace GameInterface.Serialization
     public interface IBinaryPackageFactory
     {
         IObjectManager ObjectManager { get; }
+
+        IGameItemList GameItemList { get; }
 
         T GetBinaryPackage<T>(object obj);
 
@@ -27,12 +30,16 @@ namespace GameInterface.Serialization
 
         public IObjectManager ObjectManager { get; }
 
-        public BinaryPackageFactory(IObjectManager objectManager)
+        public IGameItemList GameItemList { get; }
+
+        public BinaryPackageFactory(IObjectManager objectManager, IGameItemList gameItemList)
         {
             ObjectManager = objectManager;
+            GameItemList = gameItemList;
         }
 
         private readonly Dictionary<ObjectAndType, IBinaryPackage> InstantiatedPackages = new Dictionary<ObjectAndType, IBinaryPackage>();
+        private int packageGraphDepth;
 
         private static void CollectBinaryPackageTypes()
         {
@@ -79,25 +86,40 @@ namespace GameInterface.Serialization
         [MethodImpl(MethodImplOptions.Synchronized)]
         public IBinaryPackage GetBinaryPackage(object obj)
         {
-            if (obj == null) return new NullBinaryPackage();
+            bool isRootPackage = packageGraphDepth == 0;
+            packageGraphDepth++;
 
-            Type type = obj.GetType();
-   
-            if (type.IsFullySerializable()) return new PrimitiveBinaryPackage(obj);
-
-            ObjectAndType wrappedObj = new ObjectAndType(type.AssemblyQualifiedName, obj);
-
-            if (InstantiatedPackages.TryGetValue(wrappedObj, out IBinaryPackage serializer))
+            try
             {
-                return serializer;
+                if (obj == null) return new NullBinaryPackage();
+
+                Type type = obj.GetType();
+
+                if (type.IsEnum) return new EnumBinaryPackage(obj);
+                if (PrimitiveBinaryPackage.IsSupported(type)) return new PrimitiveBinaryPackage(obj);
+
+                ObjectAndType wrappedObj = new ObjectAndType(type.AssemblyQualifiedName, obj);
+
+                if (InstantiatedPackages.TryGetValue(wrappedObj, out IBinaryPackage serializer))
+                {
+                    return serializer;
+                }
+
+                IBinaryPackage package = CreateBinaryPackage(obj);
+                Register(wrappedObj, package);
+
+                package.Pack();
+
+                return package;
             }
-
-            IBinaryPackage package = CreateBinaryPackage(obj);
-            Register(wrappedObj, package);
-
-            package.Pack();
-
-            return package;
+            finally
+            {
+                packageGraphDepth--;
+                if (isRootPackage)
+                {
+                    InstantiatedPackages.Clear();
+                }
+            }
         }
 
         private IBinaryPackage CreateBinaryPackage(object obj)

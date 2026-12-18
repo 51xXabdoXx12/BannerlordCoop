@@ -1,15 +1,19 @@
-﻿using Common;
+using Common;
 using Common.Logging;
-using Common.Messaging;
 using GameInterface.Policies;
-using GameInterface.Services.MapEvents.Messages.Start;
+using GameInterface.Services.MapEvents.Extensions;
+using GameInterface.Services.MapEvents.Handlers;
 using GameInterface.Services.ObjectManager;
+using GameInterface.Services.SiegeEvents.Handlers;
 using HarmonyLib;
 using Helpers;
 using Serilog;
+using System;
+using TaleWorlds.CampaignSystem;
 using TaleWorlds.CampaignSystem.Encounters;
 using TaleWorlds.CampaignSystem.GameMenus;
 using TaleWorlds.CampaignSystem.MapEvents;
+using TaleWorlds.CampaignSystem.Party;
 
 namespace GameInterface.Services.MapEvents.Patches;
 
@@ -20,7 +24,7 @@ internal class EncounterAttackConsequencePatch
 
     [HarmonyPatch(nameof(MenuHelper.EncounterAttackConsequence))]
     [HarmonyPrefix]
-    private static bool Prefix()
+    private static bool Prefix(MenuCallbackArgs args)
     {
         if (CallOriginalPolicy.IsOriginalAllowed())
             return true;
@@ -29,19 +33,93 @@ internal class EncounterAttackConsequencePatch
         if (ModInformation.IsServer)
             return true;
 
-        var battle = PlayerEncounter.Battle;
+        Logger.Information(
+            "[PvPBattleEncounterTrace] Battle encounter option clicked: attack; party={PartyId} mapEvent={MapEventId} menu={Menu} encounter={Encounter}",
+            DescribePartyForTrace(MobileParty.MainParty?.Party),
+            DescribeMapEventForTrace(GetCurrentMapEventForTrace()),
+            Campaign.Current?.CurrentMenuContext?.GameMenu?.StringId ?? "<none>",
+            PlayerEncounter.Current != null);
 
+        var coordinator = BattleStartCoordinator.Instance;
+        if (coordinator == null)
+            return true;
+
+        var battle = GetPlayerEncounterBattleForTrace();
         if (battle == null)
         {
             Logger.Warning("Client tried to start attack mission, but PlayerEncounter.Battle was null");
             return false;
         }
 
-        // Ask the server for the authoritative map event state / mission start.
-        MessageBroker.Instance.Publish(
-            battle,
-            new AttackMissionAttempted(battle));
+        // Naval village raids are single player for now, so vanilla opens its ship and troop selection and
+        // NavalRaidMissionPatches has the server claim the battle before the mission opens
+        if (MapEventHelper.IsNavalRaid(battle))
+            return true;
 
+        // Past the walls, Attack picks the keep troops the way vanilla's hall menu does.
+        if (battle.IsSiegeKeepStage())
+        {
+            if (!ContainerProvider.TryResolve<SiegeKeepEntryHandler>(out var keep))
+            {
+                Logger.Error("Unable to resolve SiegeKeepEntryHandler for the keep attack");
+                return false;
+            }
+
+            keep.OpenTroopSelection(args, battle);
+            return false;
+        }
+
+        if (!ContainerProvider.TryResolve<IObjectManager>(out var objectManager))
+            return true;
+        if (!objectManager.TryGetId(battle, out var mapEventId))
+            return false;
+
+        // Carry the attacking party so the server can apply the attack's hostile-action consequences.
+        objectManager.TryGetId(MobileParty.MainParty, out var attackerPartyId);
+
+        // Block on the server's accept — the consequence frozen mid-call keeps the encounter menu in place during
+        // the round trip. On accept the server makes the sides mission-ready and sends NetworkStartAttackMission to
+        // open the mission; on reject (an auto-resolve already owns the event) nothing opens and the menu stays.
+        coordinator.RequestBlocking(BattleStartMode.Mission, mapEventId, attackerPartyId);
         return false;
+    }
+
+    private static MapEvent GetCurrentMapEventForTrace()
+    {
+        return GetPlayerEncounterBattleForTrace() ?? MobileParty.MainParty?.MapEvent;
+    }
+
+    private static MapEvent GetPlayerEncounterBattleForTrace()
+    {
+        try
+        {
+            return PlayerEncounter.Battle;
+        }
+        catch (NullReferenceException)
+        {
+            return null;
+        }
+    }
+
+    private static string DescribePartyForTrace(PartyBase party)
+    {
+        if (party == null)
+            return "<null>";
+
+        if (ContainerProvider.TryResolve<IObjectManager>(out var objectManager) && objectManager.TryGetId(party, out var partyId))
+            return partyId;
+
+        return party.MobileParty?.StringId ?? party.Name?.ToString() ?? "<unregistered-party>";
+    }
+
+    private static string DescribeMapEventForTrace(MapEvent mapEvent)
+    {
+        if (mapEvent == null)
+            return "<null>";
+
+        if (ContainerProvider.TryResolve<IObjectManager>(out var objectManager) && objectManager.TryGetId(mapEvent, out var mapEventId))
+            return mapEventId;
+
+        return mapEvent.StringId ?? "<unregistered-map-event>";
     }
 }

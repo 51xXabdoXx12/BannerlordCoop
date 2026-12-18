@@ -2,6 +2,7 @@
 using TaleWorlds.CampaignSystem;
 using TaleWorlds.CampaignSystem.CharacterDevelopment;
 using TaleWorlds.CampaignSystem.MapEvents;
+using TaleWorlds.CampaignSystem.Naval;
 using TaleWorlds.CampaignSystem.Party;
 using TaleWorlds.CampaignSystem.Party.PartyComponents;
 using TaleWorlds.CampaignSystem.Roster;
@@ -24,6 +25,7 @@ internal class GameObjectCreator
         { typeof(Kingdom), new KingdomBuilder() },
         { typeof(Clan), new ClanBuilder() },
         { typeof(Hero), new HeroBuilder() },
+        { typeof(HeroDeveloper), new HeroDeveloperBuilder() },
         { typeof(LordPartyComponent), new LordPartyComponentBuilder() },
         { typeof(Hideout), new HideoutBuilder() },
         { typeof(CultureObject), new CultureBuilder() },
@@ -62,7 +64,19 @@ internal class GameObjectCreator
         { typeof(VillageType), new VillageTypeBuilder() },
         { typeof(VillagerPartyComponent), new VillagerPartyComponentBuilder() },
         { typeof(TraitObject), new TraitObjectBuilder() },
-        { typeof(PropertyOwner<TraitObject>), new PropertyOwnerBuilder() }
+        { typeof(PerkObject), new PerkObjectBuilder() },
+        { typeof(CharacterAttribute), new CharacterAttributeBuilder() },
+        { typeof(SkillObject), new SkillObjectBuilder() },
+        { typeof(PropertyOwner<TraitObject>), new PropertyOwnerBuilder() },
+        { typeof(SiegeEngineType), new SiegeEngineTypeBuilder() },
+        { typeof(SiegeEngineConstructionProgress), new SiegeEngineConstructionProgressBuilder()  },
+        { typeof(StanceLink), new StanceLinkBuilder() },
+        { typeof(Army), new ArmyBuilder() },
+        { typeof(Ship), new ShipBuilder() },
+        { typeof(ShipHull), new ShipHullBuilder() },
+        { typeof(ShipSlot), new ShipSlotBuilder() },
+        { typeof(ShipUpgradePiece), new ShipUpgradePieceBuilder() },
+        { typeof(Figurehead), new FigureheadBuilder() },
     };
 
     public static T CreateInitializedObject<T>()

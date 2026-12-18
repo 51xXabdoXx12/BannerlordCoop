@@ -1,6 +1,5 @@
 ﻿using Common.Messaging;
 using GameInterface.Services.Inventory.Data;
-using GameInterface.Services.TroopRosters.Data;
 using ProtoBuf;
 using System.Collections.Generic;
 using TaleWorlds.Core;
@@ -27,27 +26,33 @@ internal readonly struct CompleteTrade : ICommand
     [ProtoMember(8)]
     public readonly bool CanGainXpFromDiscarding;
     [ProtoMember(9)]
-    public readonly string HeroId;
+    public readonly bool IsManagingWarehouse;
     [ProtoMember(10)]
-    public readonly int TotalAmount;
-    [ProtoMember(11)]
-    public readonly int MerchantGold;
+    public readonly string HeroId;
     [ProtoMember(12)]
-    public readonly string PartyId;
+    public readonly int TotalAmount;
     [ProtoMember(13)]
-    public readonly bool IsSettlementComponentNull;
+    public readonly int MerchantGold;
     [ProtoMember(14)]
+    public readonly string OwnerPartyId;
+    [ProtoMember(15)]
+    public readonly string CurrentMobilePartyId;
+    [ProtoMember(16)]
+    public readonly bool IsSettlementComponentNull;
+    [ProtoMember(17)]
     public readonly string CurrentSettlementComponentId;
 
-    [ProtoMember(15)]
-    public readonly (ItemRosterElementData, int)[] BoughtItems;
-    [ProtoMember(16)]
-    public readonly (ItemRosterElementData, int)[] SoldItems;
-
-    [ProtoMember(17)]
-    public readonly string TroopRosterId;
     [ProtoMember(18)]
-    public readonly TroopRosterData TroopRosterData;
+    public readonly (ItemRosterElementData, int)[] BoughtItems;
+    [ProtoMember(19)]
+    public readonly (ItemRosterElementData, int)[] SoldItems;
+    [ProtoMember(20)]
+    public readonly string ForceTransferId;
+    [ProtoMember(21)]
+    public readonly ItemRosterElement[] InitialPlayerRoster;
+    // SoldItems holds the left side for the discard XP when CanGainXpFromDiscarding, so the screen's own sales ride here
+    [ProtoMember(22)]
+    public readonly (ItemRosterElementData, int)[] TransactionSoldItems;
 
     public CompleteTrade(
         string fromItemRosterId,
@@ -58,16 +63,19 @@ internal readonly struct CompleteTrade : ICommand
         Dictionary<string, EquipmentData[]> characterIdEquipmentsData,
         bool isTrading,
         bool canGainXpFromDiscarding,
+        bool isManagingWarehouse,
         string heroId,
         int totalAmount,
         int merchantGold,
-        string partyId,
+        string ownerPartyId,
+        string currentMobilePartyId,
         bool isSettlementComponentNull,
         string currentSettlementComponentId,
         (ItemRosterElementData, int)[] boughtItems,
         (ItemRosterElementData, int)[] soldItems,
-        string troopRosterId,
-        TroopRosterData troopRosterData)
+        string forceTransferId = null,
+        ItemRosterElement[] initialPlayerRoster = null,
+        (ItemRosterElementData, int)[] transactionSoldItems = null)
     {
         FromItemRosterId = fromItemRosterId;
         IsFromItemRosterNull = isFromItemRosterNull;
@@ -77,15 +85,18 @@ internal readonly struct CompleteTrade : ICommand
         CharacterIdEquipmentsData = characterIdEquipmentsData;
         IsTrading = isTrading;
         CanGainXpFromDiscarding = canGainXpFromDiscarding;
+        IsManagingWarehouse = isManagingWarehouse;
         HeroId = heroId;
         TotalAmount = totalAmount;
         MerchantGold = merchantGold;
-        PartyId = partyId;
+        OwnerPartyId = ownerPartyId;
+        CurrentMobilePartyId = currentMobilePartyId;
         IsSettlementComponentNull = isSettlementComponentNull;
         CurrentSettlementComponentId = currentSettlementComponentId;
         BoughtItems = boughtItems;
         SoldItems = soldItems;
-        TroopRosterId = troopRosterId;
-        TroopRosterData = troopRosterData;
+        ForceTransferId = forceTransferId;
+        InitialPlayerRoster = initialPlayerRoster;
+        TransactionSoldItems = transactionSoldItems;
     }
 }

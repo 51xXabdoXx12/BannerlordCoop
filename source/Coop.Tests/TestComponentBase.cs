@@ -1,29 +1,65 @@
-﻿using Autofac;
+﻿using GameInterface.Services.UI.PlayerList;
+using Autofac;
+using Common.Commands;
 using Common.Messaging;
 using Common.Network;
 using Common.Serialization;
 using Common.Tests.Utils;
-using Coop.Core;
+using Coop.Core.Server.Connections;
+using Coop.Core.Server.Services.Instances.Relay;
+using Coop.Core.Server.Services.Kingdoms;
+using Coop.Core.Server.Services.MobileParties;
+using Coop.Core.Server.Services.Save;
 using Coop.Tests.Mocks;
+using GameInterface.AutoSync;
+using GameInterface.Configuration;
+using GameInterface.Services.AdvancedStart.Interfaces;
 using GameInterface.CoopSessionData;
-using GameInterface.DynamicSync;
 using GameInterface.Registry;
-using GameInterface.Services.Entity;
+using GameInterface.Registry.Auto;
+using GameInterface.Services.Armies;
+using GameInterface.Services.CampaignService.Interfaces;
+using GameInterface.Services.Chat;
+using GameInterface.Services.Voice;
+using GameInterface.Services.Villages;
 using GameInterface.Services.GameState.Interfaces;
 using GameInterface.Services.Heroes.Interaces;
+using GameInterface.Services.MapTracking;
 using GameInterface.Services.Heroes.Interfaces;
+using GameInterface.Services.Issues.Framework.Interface;
+using GameInterface.Services.Education.Interfaces;
+using GameInterface.Services.Kingdoms;
+using GameInterface.Services.Locations.Hosting;
+using GameInterface.Services.MapEvents;
+using GameInterface.Services.MapEvents.Handlers;
+using GameInterface.Services.MapEvents.Initialization;
+using GameInterface.Services.MapEvents.Interfaces;
+using GameInterface.Services.MapEvents.Participation;
+using GameInterface.Services.MapEvents.TroopSupply;
+using GameInterface.Services.MobileParties.Data;
 using GameInterface.Services.MobileParties.Interfaces;
 using GameInterface.Services.Modules;
 using GameInterface.Services.Modules.Validators;
 using GameInterface.Services.ObjectManager;
+using GameInterface.Services.PartyVisuals.Interfaces;
 using GameInterface.Services.Players;
+using GameInterface.Services.Players.Data;
+using GameInterface.Services.Players.Interfaces;
+using GameInterface.Services.Save.Interfaces;
+using GameInterface.Services.Settlements.Interfaces;
+using GameInterface.Services.Ships;
+using GameInterface.Services.SiegeEvents;
+using GameInterface.Services.SiegeEvents.Interfaces;
+using GameInterface.Services.Stances.Interfaces;
 using GameInterface.Services.Time.Interfaces;
 using GameInterface.Services.TroopRosters.Interfaces;
+using GameInterface.Services.UI;
 using GameInterface.Services.UI.Interfaces;
+using GameInterface.Services.UI.JoinCancel;
+using GameInterface.Services.Villages.Interfaces;
 using Moq;
 using Serilog;
 using System;
-using System.Collections.Generic;
 using Xunit.Abstractions;
 using IGameInterface = GameInterface.IGameInterface;
 
@@ -51,7 +87,7 @@ internal abstract class TestComponentBase
     {
         RegisterCommonTypes(builder);
 
-        var container = SetupContainerProvider(builder);
+        var container = builder.Build();
 
         TestMessageBroker = container.Resolve<TestMessageBroker>();
         TestNetwork = container.Resolve<TestNetwork>();
@@ -68,33 +104,104 @@ internal abstract class TestComponentBase
         builder.RegisterType<SerializableTypeMapper>().As<ISerializableTypeMapper>().InstancePerLifetimeScope();
         builder.RegisterType<ProtoBufSerializer>().As<ICommonSerializer>().InstancePerLifetimeScope();
         builder.RegisterType<TestMessageBroker>().AsSelf().As<IMessageBroker>().InstancePerLifetimeScope();
-        builder.RegisterType<ContainerProvider>().As<IContainerProvider>().InstancePerLifetimeScope();
         builder.RegisterType<TestNetwork>().AsSelf().As<INetwork>().InstancePerLifetimeScope();
         builder.RegisterType<ModuleValidator>().As<IModuleValidator>().SingleInstance();
 
 
         builder.RegisterType<ObjectManager>().As<IObjectManager>().InstancePerLifetimeScope();
+        builder.RegisterType<MobilePartyBehaviorSnapshot>().As<IMobilePartyBehaviorSnapshot>().InstancePerDependency();
+        RegisterMock<IPartyBehaviorWireMapper>(builder);
+        RegisterMock<IPartyPositionAuthority>(builder);
         builder.RegisterType<RegistryCollection>().As<IRegistryCollection>().InstancePerLifetimeScope();
+        builder.RegisterType<KingdomCreationSettlementTracker>().As<IKingdomCreationSettlementTracker>().InstancePerLifetimeScope();
+        builder.RegisterType<KingdomDecisionDataConverter>().As<IKingdomDecisionDataConverter>().InstancePerLifetimeScope();
 
         RegisterMock<ILogger>(builder);
+        RegisterMock<ICoopCommandArgsFactory>(builder);
         RegisterMock<IGameInterface>(builder);
-        RegisterMock<IDynamicSyncPatchCollector>(builder);
+        var modConfig = new Mock<IModConfig>();
+        modConfig.SetupGet(config => config.Data).Returns(new ModConfigData());
+        builder.RegisterInstance(modConfig).AsSelf().SingleInstance();
+        builder.RegisterInstance(modConfig.Object).As<IModConfig>().SingleInstance();
+        RegisterMock<IAutoSyncPatchCollector>(builder);
         RegisterMock<IHeroInterface>(builder);
+        RegisterMock<IAdvancedStartInterface>(builder);
         RegisterMock<IModuleInfoProvider>(builder);
+        RegisterMock<IModuleNameProvider>(builder);
         RegisterMock<IRegistryManager>(builder);
-        RegisterMock<IPlayerManager>(builder);
+        RegisterMock<ILoadedSaveRepairer>(builder);
+        RegisterMock<IHideoutEncounterHold>(builder);
+        RegisterPlayerManagerMock(builder);
+        RegisterMock<IPlayerPartyRestorer>(builder);
+        RegisterMock<IPlayerCreationRollback>(builder);
+        RegisterMock<IPlayerMapTracking>(builder);
         RegisterMock<ITimeControlInterface>(builder);
         RegisterMock<ITroopRosterInterface>(builder);
         RegisterMock<IMapTimeTrackerInterface>(builder);
+        RegisterMock<IJoinCampaignBaselineSender>(builder);
+        RegisterMock<IJoinCampaignKingdomBaseLineSender>(builder);
         RegisterMock<ILoadingInterface>(builder);
+        RegisterMock<IJoinAttemptOverlay>(builder);
         RegisterMock<ICoopSessionProvider>(builder);
         RegisterMock<ITroopRosterInterface>(builder);
         RegisterMock<IMobilePartyInterface>(builder);
         RegisterMock<IGameStateInterface>(builder);
+        RegisterMock<ISettlementInterface>(builder);
+        RegisterMock<ISiegeEventInterface>(builder);
+        RegisterMock<IPartyDiplomaticHandlerCampaignBehaviorInterface>(builder);
+        RegisterMock<IPartyVisualInterface>(builder);
+        RegisterMock<ISiegeBreakOut>(builder);
+        RegisterMock<IArmyLeaver>(builder);
+        RegisterMock<IAttachmentIdMapper>(builder);
+        RegisterMock<ILootShipHold>(builder);
+        RegisterMock<IAutoRegistryFactory>(builder);
+        RegisterMock<IBattleTroopReserveBuilder>(builder);
+        RegisterMock<IMapEventInitializationBarrier>(builder);
+        RegisterMock<IConnectedPlayerCountService>(builder);
+        RegisterMock<IChatService>(builder);
+        RegisterMock<IPlayerListService>(builder);
+        RegisterMock<IPlayerActivityReader>(builder);
+        RegisterMock<IPlatformDisplayNameProvider>(builder);
+        RegisterMock<IVoiceClient>(builder);
+        RegisterMock<IChatPlayerNameResolver>(builder);
+        RegisterMock<IChatFactionMembership>(builder);
+        // BattleHostHandler (MissionModule, auto-activated) needs the registry and the troop ledger,
+        // which the real containers get from GameInterfaceModule — not loaded here.
+        RegisterMock<IBattleHostRegistry>(builder);
+        RegisterMock<IBattleHostRetentionPolicy>(builder);
+        RegisterMock<IBattleTroopLedger>(builder);
+        RegisterMock<IRetreatedMapEventPartyTracker>(builder);
+        // ServerBattleShipFateHandler (ServerModule, auto-activated) holds and applies naval ship fates through these, and
+        // ServerNavalNpcFleetAttemptHandler records the AI fleet attempts in the tracker.
+        RegisterMock<IBattleShipFateLedger>(builder);
+        RegisterMock<IBattleShipFateApplier>(builder);
+        RegisterMock<INavalNpcFleetAttemptTracker>(builder);
+        // ServerBattleCompletionHandler holds a refused finalize back while the battle mode is busy.
+        RegisterMock<IStalledMapEventResolver>(builder);
+        RegisterMock<IServerMapEventFinalizer>(builder);
+        // LocationHostHandler (MissionModule, auto-activated) needs its registry the same way.
+        RegisterMock<ILocationHostRegistry>(builder);
+        // AgentHitSoundFixtureHandler (MissionModule, auto-activated in DEBUG) needs the args factory,
+        // which the real containers get from GameInterfaceModule.
+        builder.RegisterType<CoopCommandArgsFactory>().As<ICoopCommandArgsFactory>().InstancePerDependency();
+        RegisterMock<IRaidAiInterventionConfigInterface>(builder);
+        RegisterMock<ITacticalUnitSymbolsConfigInterface>(builder);
+        RegisterMock<IVillageHostileActionInterface>(builder);
+        RegisterMock<IClientVillageHostileActionTracker>(builder);
+        RegisterMock<IClientForceActionDenialTracker>(builder);
+        RegisterMock<IClientDeferredForceTransferScreenTracker>(builder);
+        RegisterMock<IIssueOwnershipRegistry>(builder);
+        RegisterMock<IQuestFeatureFlag>(builder);
+        RegisterMock<IEducationCampaignBehaviorInterface>(builder);
+        RegisterMock<IServerOptionsProvider>(builder);
+        // The real RelayDropLog (ServerModule) starts a summary poller per container.
+        RegisterMock<IRelayDropLog>(builder);
+        RegisterMock<ISteamBanList>(builder);
+        RegisterMock<ISaveNotificationInterface>(builder);
+        RegisterMock<IPlayerMessageInterface>(builder);
+        RegisterMock<ICoopCommandArgsFactory>(builder);
 
-        // ISaveInterface is consumed by TransferSaveState's constructor, which packages a save the
-        // moment the state is entered. Give it a non-null default so simply entering the state does
-        // not NRE; tests that assert on the transferred save re-stub the return value.
+        // Entering TransferSaveState sends a save immediately. Tests that inspect its contents override this default.
         var saveInterfaceMock = new Mock<ISaveInterface>();
         saveInterfaceMock.Setup(m => m.SaveCurrentGame())
             .Returns(new SaveResults(true, Array.Empty<byte>(), "test-campaign"));
@@ -104,18 +211,31 @@ internal abstract class TestComponentBase
         return builder;
     }
 
-    private void RegisterMock<T>(ContainerBuilder builder) where T : class
+    protected void RegisterMock<T>(ContainerBuilder builder) where T : class
     {
         var mock = new Mock<T>();
         builder.RegisterInstance(mock).AsSelf().SingleInstance();
         builder.RegisterInstance(mock.Object).As<T>().SingleInstance();
     }
 
+    /// <summary>
+    /// The connection states replay the existing players to a joining peer, iterating
+    /// <see cref="IPlayerManager.Players"/>. Default it to empty so simply entering those states does not
+    /// NRE; tests that exercise the replay re-stub it.
+    /// </summary>
+    private void RegisterPlayerManagerMock(ContainerBuilder builder)
+    {
+        var mock = new Mock<IPlayerManager>();
+        mock.Setup(m => m.Players).Returns(Array.Empty<Player>());
+        builder.RegisterInstance(mock).AsSelf().SingleInstance();
+        builder.RegisterInstance(mock.Object).As<IPlayerManager>().SingleInstance();
+    }
+
     private IContainer SetupContainerProvider(ContainerBuilder builder)
     {
         var container = builder.Build();
 
-        container.Resolve<IContainerProvider>().SetProvider(container);
+        global::GameInterface.ContainerProvider.SetContainer(container);
 
         return container;
     }

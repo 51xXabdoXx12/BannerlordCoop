@@ -1,30 +1,17 @@
-﻿using Common;
+﻿using Common.Commands;
+using Common;
 using Common.Extensions;
-using Common.Messaging;
-using Common.Util;
-using GameInterface.Registry;
-using GameInterface.Registry.Auto;
-using GameInterface.Services.Armies.Messages;
-using GameInterface.Services.Armies.Messages.Lifetime;
-using GameInterface.Services.Armies.Patches;
 using GameInterface.Services.ObjectManager;
-using Helpers;
+using GameInterface.Utils.Commands;
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Net;
-using System.Runtime.Serialization;
 using System.Text;
-using System.Threading.Tasks;
 using TaleWorlds.CampaignSystem;
 using TaleWorlds.CampaignSystem.Actions;
 using TaleWorlds.CampaignSystem.Party;
 using TaleWorlds.CampaignSystem.Settlements;
-using TaleWorlds.Core;
-using TaleWorlds.Localization;
-using static HarmonyLib.Code;
 using static TaleWorlds.CampaignSystem.Army;
-using static TaleWorlds.Library.CommandLineFunctionality;
 
 namespace GameInterface.Services.Armies.Commands;
 
@@ -33,35 +20,52 @@ namespace GameInterface.Services.Armies.Commands;
 /// </summary>
 public class ArmyDebugCommand
 {
+    private static CoopCommandResult Succeeded(string output) =>
+        new CoopCommandResult(true, output);
+
+    private static CoopCommandResult Failed(string output) =>
+        new CoopCommandResult(false, output, "command_failed");
+
     // coop.debug.army.list
     /// <summary>
     /// Lists all the current Army
     /// </summary>
-    [CommandLineArgumentFunction("list", "coop.debug.army")]
-    public static string ListArmy(List<string> args)
+
+    public sealed class ArmyListCoopCommand : ICoopCommand
     {
-        StringBuilder stringBuilder = new StringBuilder();
+        public string Prefix => "coop.debug.army";
 
+        public string Name => "list";
 
+        public string Description => "Lists registered armies.";
 
-        if (ContainerProvider.TryResolve<IObjectManager>(out var objectManager) == false)
+        public CoopCommandSide Side => CoopCommandSide.Both;
+
+        public IExpectedArgs[] ExpectedArgs { get; } = System.Array.Empty<IExpectedArgs>();
+
+        public CoopCommandResult ProcessCommand(ICoopCommandArgs args)
         {
-            return $"Unable to resolve {nameof(ArmyRegistry)}";
-        }
+            StringBuilder stringBuilder = new StringBuilder();
 
-        foreach (var army in Kingdom.All.SelectMany(kingdom => kingdom.Armies))
-        {
-            if (!objectManager.TryGetId(army, out var armyId))
+            if (ContainerProvider.TryResolve<IObjectManager>(out var objectManager) == false)
             {
-                stringBuilder.AppendLine($"Unable to get id for Army Name: '{army.Name}'");
-                continue;
+                return Failed($"Unable to resolve {nameof(ArmyRegistry)}");
             }
 
-            stringBuilder.AppendLine($"Name: '{army.Name}'");
-            stringBuilder.AppendLine($"StringId: '{armyId}'");
-        }
+            foreach (var army in Kingdom.All.SelectMany(kingdom => kingdom.Armies))
+            {
+                if (!objectManager.TryGetId(army, out var armyId))
+                {
+                    stringBuilder.AppendLine($"Unable to get id for Army Name: '{army.Name}'");
+                    continue;
+                }
 
-        return stringBuilder.ToString();
+                stringBuilder.AppendLine($"Name: '{army.Name}'");
+                stringBuilder.AppendLine($"StringId: '{armyId}'");
+            }
+
+            return Succeeded(stringBuilder.ToString());
+        }
     }
 
     // coop.debug.army.create empire town_EN2 lord_1_1 Raider
@@ -71,59 +75,67 @@ public class ArmyDebugCommand
     /// <summary>
     /// Creates a new army on the server and clients
     /// </summary>
-    [CommandLineArgumentFunction("create", "coop.debug.army")]
-    public static string CreateArmy(List<string> args)
+
+    public sealed class ArmyCreateCoopCommand : ICoopCommand
     {
-        var sb = new StringBuilder();
-        if (ModInformation.IsClient)
+        private readonly ICommandObjectResolver resolver;
+
+        public ArmyCreateCoopCommand(ICommandObjectResolver resolver)
         {
-            return "Command is only available to run on the server";
+            this.resolver = resolver;
         }
 
-        if (args.Count != 4)
+        public string Prefix => "coop.debug.army";
+
+        public string Name => "create";
+
+        public string Description => "Creates an army on the server.";
+
+        public CoopCommandSide Side => CoopCommandSide.Server;
+
+        public IExpectedArgs[] ExpectedArgs { get; } = new IExpectedArgs[]
         {
-            var stringBuilder = new StringBuilder();
+            new ExpectedArgs("kingdom_id", "Kingdom name or id; quote names with spaces."),
+            new ExpectedArgs("target_settlement_id", "Target settlement name or id; quote names with spaces."),
+            new ExpectedArgs("hero_leader_id", "Leader hero name or id; quote names with spaces."),
+            new ExpectedArgs("army_type", "The ArmyTypes name or value."),
+        };
 
-            stringBuilder.AppendLine("Usage: coop.debug.kingdom.create <kingdomId> <targetSettlmentId> <heroLeaderId> <armyType>");
-            stringBuilder.Append(GetArmyTypesUsage(stringBuilder));
-
-            return stringBuilder.ToString();
-        }
-
-        if (ContainerProvider.TryResolve<IObjectManager>(out var objectManager) == false)
+        public CoopCommandResult ProcessCommand(ICoopCommandArgs args)
         {
-            return "Unable to get ObjectManager";
-        }
+            var sb = new StringBuilder();
+            if (ModInformation.IsClient)
+            {
+                return Failed("Command is only available to run on the server");
+            }
 
-        var kingdomId = args[0];
-        if (objectManager.TryGetObject<Kingdom>(kingdomId, out var kingdom) == false)
-        {
-            return $"Unable to get Kingdom with {kingdomId}";
-        }
+            if (resolver.TryResolveKingdom(args[0], out var kingdom, out var error) == false)
+            {
+                return Failed(error);
+            }
 
-        var targetSettlmentId = args[1];
-        if (objectManager.TryGetObject<Settlement>(targetSettlmentId, out var targetSettlment) == false)
-        {
-            return $"Unable to get Settlement with {targetSettlmentId}";
-        }
+            if (resolver.TryResolveSettlement(args[1], out var targetSettlment, out error) == false)
+            {
+                return Failed(error);
+            }
 
-        var heroLeaderId = args[2];
-        if (objectManager.TryGetObject<Hero>(heroLeaderId, out var armyLeader) == false)
-        {
-            return $"Unable to get Hero with {heroLeaderId}";
-        }
+            if (resolver.TryResolveHero(args[2], out var armyLeader, out error) == false)
+            {
+                return Failed(error);
+            }
 
-        var armyTypeInt = args[3];
-        if (Enum.TryParse(armyTypeInt, true, out ArmyTypes armyType) == false)
-        {
-            return $"Unable to cast {armyTypeInt} to {nameof(ArmyTypes)}\n" +
-                GetArmyTypesUsage();
-        }
+            var armyTypeInt = args[3];
+            if (Enum.TryParse(armyTypeInt, true, out ArmyTypes armyType) == false)
+            {
+                return Failed($"Unable to cast {armyTypeInt} to {nameof(ArmyTypes)}\n" +
+                    GetArmyTypesUsage());
+            }
 
-        kingdom.CreateArmy(armyLeader, targetSettlment, armyType);
-        var army = armyLeader.PartyBelongedTo?.Army;
-        sb.AppendLine($"Created army {army.Name.ToString()}");
-        return sb.ToString();
+            kingdom.CreateArmy(armyLeader, targetSettlment, armyType);
+            var army = armyLeader.PartyBelongedTo?.Army;
+            sb.AppendLine($"Created army {army.Name.ToString()}");
+            return Succeeded(sb.ToString());
+        }
     }
 
     private static string GetArmyTypesUsage(StringBuilder stringBuilder = null)
@@ -146,40 +158,56 @@ public class ArmyDebugCommand
     /// <summary>
     /// Deletes an army on the server and clients
     /// </summary>
-    [CommandLineArgumentFunction("destroy", "coop.debug.army")]
-    public static string DestroyArmy(List<string> args)
+
+    public sealed class ArmyDestroyCoopCommand : ICoopCommand
     {
-        if (ModInformation.IsClient)
+        private readonly ICommandObjectResolver resolver;
+
+        public ArmyDestroyCoopCommand(ICommandObjectResolver resolver)
         {
-            return "Command is only available to run on the server";
+            this.resolver = resolver;
         }
 
-        if (args.Count != 2)
-        {
-            return "Usage: coop.debug.kingdom.destroy <armyId> <disbandArmyReason>";
-        }
+        public string Prefix => "coop.debug.army";
 
-        if (ContainerProvider.TryResolve<IObjectManager>(out var objectManager) == false)
-        {
-            return $"Unable to get {nameof(IObjectManager)}";
-        }
+        public string Name => "destroy";
 
-        var armyId = args[0];
-        if (objectManager.TryGetObject<Army>(armyId, out var army) == false)
-        {
-            return $"Unable to get {nameof(Army)} with {armyId}";
-        }
+        public string Description => "Destroys an army on the server.";
 
-        var disbandArmyReason = args[1];
-        if (Enum.TryParse(disbandArmyReason, true, out ArmyDispersionReason reason) == false)
-        {
-            return $"Unable to cast {disbandArmyReason} to {nameof(ArmyDispersionReason)}\n" +
-                GetArmyDispersionReasonUsage();
-        }
-        var armyName = army.Name.ToString();
-        DisbandArmyAction.ApplyInternal(army, reason);
+        public CoopCommandSide Side => CoopCommandSide.Server;
 
-        return $"Destroyed army {armyName} with id {armyId}";
+        public IExpectedArgs[] ExpectedArgs { get; } = new IExpectedArgs[]
+        {
+            new ExpectedArgs("army_id", "Army name or id; quote names with spaces."),
+            new ExpectedArgs("disband_reason", "The ArmyDispersionReason name or value."),
+        };
+
+        public CoopCommandResult ProcessCommand(ICoopCommandArgs args)
+        {
+            if (ModInformation.IsClient)
+            {
+                return Failed("Command is only available to run on the server");
+            }
+
+            if (resolver.TryResolveArmy(args[0], out var army, out var error) == false)
+            {
+                return Failed(error);
+            }
+
+            // Read before the disband unregisters the army.
+            var armyId = resolver.DisplayId(army);
+
+            var disbandArmyReason = args[1];
+            if (Enum.TryParse(disbandArmyReason, true, out ArmyDispersionReason reason) == false)
+            {
+                return Failed($"Unable to cast {disbandArmyReason} to {nameof(ArmyDispersionReason)}\n" +
+                    GetArmyDispersionReasonUsage());
+            }
+            var armyName = army.Name.ToString();
+            DisbandArmyAction.ApplyInternal(army, reason);
+
+            return Succeeded($"Destroyed army {armyName} with id {armyId}");
+        }
     }
 
     private static string GetArmyDispersionReasonUsage(StringBuilder stringBuilder = null)
@@ -202,158 +230,250 @@ public class ArmyDebugCommand
     /// <summary>
     /// Lists all the current Mobile Parties for an Army
     /// </summary>
-    /// 
-    [CommandLineArgumentFunction("mobile_party_list", "coop.debug.army")]
-    public static string GetMobilePartyList(List<string> args)
+    ///
+
+    public sealed class ArmyMobilePartyListCoopCommand : ICoopCommand
     {
+        private readonly ICommandObjectResolver resolver;
 
-        var stringBuilder = new StringBuilder();
-
-
-        if (args.Count != 1)
+        public ArmyMobilePartyListCoopCommand(ICommandObjectResolver resolver)
         {
-
-            return "Usage: coop.debug.army.mobile_party_list <ArmyId>";
+            this.resolver = resolver;
         }
 
-        string armyId = args[0];
+        public string Prefix => "coop.debug.army";
 
+        public string Name => "mobile_party_list";
 
-        if (ContainerProvider.TryResolve<IObjectManager>(out var objectManager) == false)
+        public string Description => "Lists parties in an army.";
+
+        public CoopCommandSide Side => CoopCommandSide.Both;
+
+        public IExpectedArgs[] ExpectedArgs { get; } = new IExpectedArgs[]
         {
-            return $"Unable to get {nameof(IObjectManager)}";
-        }
+            new ExpectedArgs("army_id", "Army name or id; quote names with spaces."),
+        };
 
-        if (objectManager.TryGetObject<Army>(armyId, out var army) == false)
+        public CoopCommandResult ProcessCommand(ICoopCommandArgs args)
         {
-            return $"Unable to get {nameof(Army)} with {armyId}";
-        }
+            var stringBuilder = new StringBuilder();
 
-        foreach (var mobileParty in army.Parties)
-        {
-            stringBuilder.AppendLine($"Name: {mobileParty.Name}\nStringId: {mobileParty.StringId}");
-        }
+            if (resolver.TryResolveArmy(args[0], out var army, out var error) == false)
+            {
+                return Failed(error);
+            }
 
-        return stringBuilder.ToString();
+            foreach (var mobileParty in army.Parties)
+            {
+                stringBuilder.AppendLine($"Name: {mobileParty.Name}\nStringId: {mobileParty.StringId}");
+            }
+
+            return Succeeded(stringBuilder.ToString());
+        }
     }
 
     // coop.debug.army.mobile_party_add Army_Created_1 lord_1_34_party_1
     /// <summary>
     /// Add a Mobile Party to an Army
     /// </summary>
-    /// 
-    [CommandLineArgumentFunction("mobile_party_add", "coop.debug.army")]
-    public static string AddMobileParty(List<string> args)
+    ///
+
+    public sealed class ArmyMobilePartyAddCoopCommand : ICoopCommand
     {
+        private readonly ICommandObjectResolver resolver;
 
-        var stringBuilder = new StringBuilder();
-
-
-        if (args.Count != 2)
+        public ArmyMobilePartyAddCoopCommand(ICommandObjectResolver resolver)
         {
-
-            return "Usage: coop.debug.army.mobile_party_add <ArmyId> <MobilePartyId>";
+            this.resolver = resolver;
         }
 
-        string armyId = args[0];
-        string mobilePartyId = args[1];
+        public string Prefix => "coop.debug.army";
 
+        public string Name => "mobile_party_add";
 
-        if (ContainerProvider.TryResolve<IObjectManager>(out var objectManager) == false)
+        public string Description => "Adds a mobile party to an army.";
+
+        public CoopCommandSide Side => CoopCommandSide.Both;
+
+        public IExpectedArgs[] ExpectedArgs { get; } = new IExpectedArgs[]
         {
-            return $"Unable to get {nameof(IObjectManager)}";
-        }
+            new ExpectedArgs("army_id", "Army name or id; quote names with spaces."),
+            new ExpectedArgs("mobile_party_id", "Mobile party name or id; quote names with spaces."),
+        };
 
-        if (objectManager.TryGetObject(mobilePartyId, out MobileParty mobileParty) == false)
+        public CoopCommandResult ProcessCommand(ICoopCommandArgs args)
         {
-            return $"Unable to get {nameof(MobileParty)} with {mobilePartyId}";
+            var stringBuilder = new StringBuilder();
+
+            if (resolver.TryResolveMobileParty(args[1], out var mobileParty, out var error) == false)
+            {
+                return Failed(error);
+            }
+
+            if (resolver.TryResolveArmy(args[0], out var army, out error) == false)
+            {
+                return Failed(error);
+            }
+
+            var armyId = resolver.DisplayId(army);
+
+            mobileParty.Army = army;
+
+            stringBuilder.AppendLine($"Added {mobileParty.Name} to {armyId}");
+
+            return Succeeded(stringBuilder.ToString());
         }
-
-
-        if (objectManager.TryGetObject<Army>(armyId, out var army) == false)
-        {
-            return $"Unable to get {nameof(Army)} with {armyId}";
-        }
-
-        mobileParty.Army = army;
-
-        stringBuilder.AppendLine($"Added {mobileParty.Name} to {armyId}");
-
-        return stringBuilder.ToString();
     }
 
     // coop.debug.army.mobile_party_remove Army_Created_1 lord_1_3_party_1
     /// <summary>
     /// Add a Mobile Party to an Army
     /// </summary>
-    /// 
-    [CommandLineArgumentFunction("mobile_party_remove", "coop.debug.army")]
-    public static string RemoveMobileParty(List<string> args)
+    ///
+
+    public sealed class ArmyMobilePartyRemoveCoopCommand : ICoopCommand
     {
+        private readonly ICommandObjectResolver resolver;
 
-        var stringBuilder = new StringBuilder();
-
-
-        if (args.Count != 2)
+        public ArmyMobilePartyRemoveCoopCommand(ICommandObjectResolver resolver)
         {
-
-            return "Usage: coop.debug.army.mobile_party_remove <ArmyId> <MobilePartyId>";
+            this.resolver = resolver;
         }
 
-        string armyId = args[0];
-        string mobilePartyId = args[1];
+        public string Prefix => "coop.debug.army";
 
+        public string Name => "mobile_party_remove";
 
-        if (ContainerProvider.TryResolve<IObjectManager>(out var objectManager) == false)
+        public string Description => "Removes a mobile party from an army.";
+
+        public CoopCommandSide Side => CoopCommandSide.Both;
+
+        public IExpectedArgs[] ExpectedArgs { get; } = new IExpectedArgs[]
         {
-            return $"Unable to get {nameof(IObjectManager)}";
-        }
+            new ExpectedArgs("army_id", "Army name or id; quote names with spaces."),
+            new ExpectedArgs("mobile_party_id", "Mobile party name or id; quote names with spaces."),
+        };
 
-        if (objectManager.TryGetObject(mobilePartyId, out MobileParty mobileParty) == false)
+        public CoopCommandResult ProcessCommand(ICoopCommandArgs args)
         {
-            return $"Unable to get {nameof(MobileParty)} with {mobilePartyId}";
+            var stringBuilder = new StringBuilder();
+
+            if (resolver.TryResolveMobileParty(args[1], out var mobileParty, out var error) == false)
+            {
+                return Failed(error);
+            }
+
+            if (resolver.TryResolveArmy(args[0], out var army, out error) == false)
+            {
+                return Failed(error);
+            }
+
+            var armyId = resolver.DisplayId(army);
+
+            mobileParty.Army = null;
+
+            stringBuilder.AppendLine($"Removed {mobileParty.Name} from {armyId}");
+
+            return Succeeded(stringBuilder.ToString());
         }
-
-
-        if (objectManager.TryGetObject<Army>(armyId, out var army) == false)
-        {
-            return $"Unable to get {nameof(Army)} with {armyId}";
-        }
-
-        mobileParty.Army = null;
-
-        stringBuilder.AppendLine($"Removed {mobileParty.Name} from {armyId}");
-
-        return stringBuilder.ToString();
     }
-    // coop.debug.army.info Army_Created_1 
+    public sealed class ArmySetObjectiveCoopCommand : ICoopCommand
+    {
+        private readonly ICommandObjectResolver resolver;
+
+        public ArmySetObjectiveCoopCommand(ICommandObjectResolver resolver)
+        {
+            this.resolver = resolver;
+        }
+
+        public string Prefix => "coop.debug.army";
+        public string Name => "set_objective";
+        public string Description => "Sets an army objective, or finishes it with None.";
+        public CoopCommandSide Side => CoopCommandSide.Server;
+        public IExpectedArgs[] ExpectedArgs { get; } = new IExpectedArgs[]
+        {
+            new ExpectedArgs("army_id", "Army name or id; quote names with spaces."),
+            new ExpectedArgs("type", "Settlement, MobileParty, or None."),
+            new ExpectedArgs("object_id", "Objective settlement or mobile party name or id (quote names with spaces), or none when finishing."),
+        };
+
+        public CoopCommandResult ProcessCommand(ICoopCommandArgs args)
+        {
+            if (ModInformation.IsClient) return Failed("Command is only available on the server");
+            if (!resolver.TryResolveArmy(args[0], out var army, out var error)) return Failed(error);
+
+            var armyId = resolver.DisplayId(army);
+            var objectiveId = "none";
+
+            if (args[1] == "None")
+                army.FinishArmyObjective();
+            else if (args[1] == "Settlement")
+            {
+                if (!resolver.TryResolveSettlement(args[2], out var settlement, out error)) return Failed(error);
+                army.AiBehaviorObject = settlement;
+                objectiveId = resolver.DisplayId(settlement);
+            }
+            else if (args[1] == "MobileParty")
+            {
+                if (!resolver.TryResolveMobileParty(args[2], out var party, out error)) return Failed(error);
+                army.AiBehaviorObject = party;
+                objectiveId = resolver.DisplayId(party);
+            }
+            else return Failed("Objective type must be Settlement, MobileParty, or None");
+
+            return Succeeded($"Army {armyId} objective: {args[1]} {objectiveId}");
+        }
+    }
+
+    // coop.debug.army.info Army_Created_1
     /// <summary>
     /// Info about army
     /// </summary>
-    /// 
-    [CommandLineArgumentFunction("info", "coop.debug.army")]
-    public static string Info(List<string> args)
-    {
-        var sb = new StringBuilder();
-        if (args.Count != 1)
-        {
+    ///
 
-            return "Usage: coop.debug.army.info <ArmyId>";
-        }
-        if (ContainerProvider.TryResolve<IObjectManager>(out var objectManager) == false)
+    public sealed class ArmyInfoCoopCommand : ICoopCommand
+    {
+        private readonly ICommandObjectResolver resolver;
+
+        public ArmyInfoCoopCommand(ICommandObjectResolver resolver)
         {
-            return $"Unable to get {nameof(IObjectManager)}";
+            this.resolver = resolver;
         }
-        if (objectManager.TryGetObject<Army>(args[0], out var army) == false)
+
+        public string Prefix => "coop.debug.army";
+
+        public string Name => "info";
+
+        public string Description => "Reports state for an army.";
+
+        public CoopCommandSide Side => CoopCommandSide.Both;
+
+        public IExpectedArgs[] ExpectedArgs { get; } = new IExpectedArgs[]
         {
-            return $"Unable to get {nameof(Army)} with {args[0]}";
+            new ExpectedArgs("army_id", "Army name or id; quote names with spaces."),
+        };
+
+        public CoopCommandResult ProcessCommand(ICoopCommandArgs args)
+        {
+            var sb = new StringBuilder();
+            if (resolver.TryResolveArmy(args[0], out var army, out var error) == false)
+            {
+                return Failed(error);
+            }
+            var armyId = resolver.DisplayId(army);
+            sb.AppendLine($"AttachedParties count: {army?.LeaderParty.AttachedParties?.Count}");
+            sb.AppendLine($"{army._parties.Count}");
+            sb.AppendLine($"LeaderHero: {army?.LeaderParty?.LeaderHero?.Name}");
+            sb.AppendLine($"Army.name {army.Name}");
+            sb.AppendLine($"Armyowner {army.ArmyOwner.Name}");
+            sb.AppendLine($"leaderparty owner {army?.LeaderParty.Owner.Name}");
+            sb.AppendLine($"armycohesion: {army?.Cohesion}");
+            var objectiveId = army.AiBehaviorObject != null ? resolver.DisplayId(army.AiBehaviorObject) : null;
+            sb.AppendLine($"ArmyId: {armyId}");
+            sb.AppendLine($"ObjectiveType: {army.AiBehaviorObject?.GetType().Name ?? "None"}");
+            sb.AppendLine($"ObjectiveId: {objectiveId ?? "none"}");
+            sb.AppendLine($"Dispersing: {army._armyIsDispersing}");
+            return Succeeded(sb.ToString());
         }
-        sb.AppendLine($"AttachedParties count: {army?.LeaderParty.AttachedParties?.Count}");
-        sb.AppendLine($"{army._parties.Count}");
-        sb.AppendLine($"LeaderHero: {army?.LeaderParty?.LeaderHero?.Name}");
-        sb.AppendLine($"Army.name {army.Name}");
-        sb.AppendLine($"Armyowner {army.ArmyOwner.Name}");
-        sb.AppendLine($"leaderparty owner {army?.LeaderParty.Owner.Name}");
-        return sb.ToString();
-        }
+    }
     }

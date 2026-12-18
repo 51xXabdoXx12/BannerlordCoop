@@ -4,7 +4,6 @@ using Serilog;
 using System;
 using System.Collections.Generic;
 using System.Reflection;
-using System.Text;
 using TaleWorlds.CampaignSystem.Party;
 using TaleWorlds.ObjectSystem;
 
@@ -26,7 +25,7 @@ internal class PartyTemplateObjectRegistry : AutoRegistryBase<PartyTemplateObjec
     {
         foreach (var partyTemplateObject in MBObjectManager.Instance.GetObjectTypeList<PartyTemplateObject>())
         {
-            objectManager.AddExisting(partyTemplateObject.StringId, partyTemplateObject);
+            RegisterExistingObject(partyTemplateObject.StringId, partyTemplateObject);
         }
     }
 

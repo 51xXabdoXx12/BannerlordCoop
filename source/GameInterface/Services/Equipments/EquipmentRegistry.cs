@@ -1,5 +1,4 @@
 ﻿using Common.Util;
-using GameInterface.Registry;
 using GameInterface.Registry.Auto;
 using GameInterface.Services.ObjectManager;
 using HarmonyLib;
@@ -56,7 +55,21 @@ internal class EquipmentRegistry : AutoRegistryBase<Equipment>
                 RegisterExistingObject(id, equipment);
             }
         }
+
+        foreach (var hero in Hero.AllAliveHeroes)
+        {
+            var heroBattleEquipment = hero.BattleEquipment;
+            var heroCivilianEquipment = hero.CivilianEquipment;
+            var heroStealthEquipment = hero.StealthEquipment;
+
+            RegisterExistingObject(GetHeroEquipmentId(hero, Equipment.EquipmentType.Battle), heroBattleEquipment);
+            RegisterExistingObject(GetHeroEquipmentId(hero, Equipment.EquipmentType.Civilian), heroCivilianEquipment);
+            RegisterExistingObject(GetHeroEquipmentId(hero, Equipment.EquipmentType.Stealth), heroStealthEquipment);
+        }
     }
+
+    // A joined player's equipment is registered under this id too, so it matches what a client loading the save registers
+    public static string GetHeroEquipmentId(Hero hero, Equipment.EquipmentType type) => $"{hero.StringId}_{type}Equipment";
 
     public override void OnClientCreated(Equipment obj, string id)
     {

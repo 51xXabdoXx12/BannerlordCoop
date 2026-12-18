@@ -1,12 +1,15 @@
 ﻿using Common;
-using Common.Caching;
 using Common.Logging;
-using GameInterface.Services.Entity;
-using GameInterface.Services.ObjectManager;
+using GameInterface.Services.MapEvents;
+using GameInterface.Services.MapEvents.Extensions;
 using GameInterface.Services.Players;
+using Helpers;
 using Serilog;
 using TaleWorlds.CampaignSystem;
+using TaleWorlds.CampaignSystem.CharacterDevelopment;
+using TaleWorlds.CampaignSystem.Encounters;
 using TaleWorlds.CampaignSystem.Party;
+using TaleWorlds.CampaignSystem.Settlements;
 
 namespace GameInterface.Services.Heroes.Extensions;
 
@@ -28,6 +31,25 @@ public static class HeroExtensions
         }
 
         return PlayerManager.TryGetControlledObjectInfo(hero, out var _);
+    }
+
+    /// <summary>A player governor counts as present in the town they govern, wherever they are.</summary>
+    public static Settlement GetGovernorSettlement(this Hero hero)
+    {
+        if (hero.IsPlayerHero() && hero.GovernorOf != null) return hero.GovernorOf.Settlement;
+
+        return hero.CurrentSettlement;
+    }
+
+    /// <summary>
+    /// The most mercenaries <paramref name="hero"/> may hire from a town stock of
+    /// <paramref name="availableMercenaries"/>. A generous hero may hire beyond the stock, as the vanilla menu and tavern dialog allow.
+    /// </summary>
+    public static int GetMercenaryHireLimit(this Hero hero, int availableMercenaries)
+    {
+        var limit = new ExplainedNumber(availableMercenaries);
+        TraitEffectHelper.ApplyTraitEffect(hero, DefaultPersonalityTraitEffects.GenerosityMercenaryRecruitmentEffect, ref limit);
+        return limit.RoundedResultNumber;
     }
 
     /// <summary>
@@ -54,4 +76,38 @@ public static class HeroExtensions
 
         return controlledObjectInfo.IsControlled;
     }
+
+    /// <summary>
+    /// Determine Whether this client owns a hero's health.
+    /// Use BattleSpawnGate.HeroAgentAuthorityProbe to determine if client has authority.
+    /// </summary>
+    public static bool IsHealthControlledByThisInstance(this Hero hero)
+    {
+        if (hero is null)
+        {
+            Logger.Error("{parameterName} was null", nameof(hero));
+            return false;
+        }
+
+        // Determine if this client has control of the hero from the mission layer
+        var agentAuthority = BattleSpawnGate.HeroAgentAuthorityProbe?.Invoke(hero);
+        if (agentAuthority.HasValue) return agentAuthority.Value;
+
+        // Fallback: Hero is this player's character
+        if (hero.IsControlledByThisInstance()) return true;
+
+        // Location fights (such as alleys) use the local LocationEncounter instead of PlayerEncounter.Current
+        if (HasLocationEncounterHealthAuthority(
+            PlayerEncounter.LocationEncounter != null,
+            hero.PartyBelongedTo == MobileParty.MainParty)) return true;
+
+        // Allow control for solo encounters where agent authority doesn't exist
+        // A solo encounter is where this client is the only involved player
+        if (PlayerEncounter.Current != null && PlayerEncounter.Current.IsSoloEncounter()) return true;
+
+        return false;
+    }
+
+    private static bool HasLocationEncounterHealthAuthority(bool hasLocationEncounter, bool belongsToMainParty)
+        => hasLocationEncounter && belongsToMainParty;
 }

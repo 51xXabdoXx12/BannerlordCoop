@@ -1,14 +1,12 @@
-﻿using Common;
-using GameInterface.Registry;
-using GameInterface.Registry.Auto;
+﻿using GameInterface.Registry.Auto;
 using GameInterface.Services.ObjectManager;
-using GameInterface.Services.TroopRosters.Patches;
 using HarmonyLib;
 using Serilog;
 using System;
 using System.Collections.Generic;
 using System.Reflection;
 using TaleWorlds.CampaignSystem;
+using TaleWorlds.CampaignSystem.MapEvents;
 using TaleWorlds.CampaignSystem.Party;
 using TaleWorlds.CampaignSystem.Roster;
 using TaleWorlds.CampaignSystem.Settlements;
@@ -23,9 +21,11 @@ internal class TroopRosterRegistry : AutoRegistryBase<TroopRoster>
     {
     }
 
-    public override IEnumerable<MethodBase> Constructors => new MethodBase[] {
-        AccessTools.Constructor(typeof(TroopRoster))
-    };
+    // No constructor hooks: the TroopRoster(PartyBase) ctor is 14 bytes of IL and gets JIT-inlined
+    // into its callers, so a Harmony lifetime prefix on it never runs. Party rosters are registered
+    // via the (non-inlined) set_OwnerParty patch (TroopRosterOwnerPartyRegistrationPatch); dummy
+    // rosters via TroopRosterCreateDummyPatch; load-time rosters via RegisterAllObjects below.
+    public override IEnumerable<MethodBase> Constructors => Array.Empty<MethodBase>();
 
     public override IEnumerable<MethodBase> DestroyMethods => Array.Empty<MethodBase>();
 
@@ -65,6 +65,24 @@ internal class TroopRosterRegistry : AutoRegistryBase<TroopRoster>
             if (settlement?.Party?.PrisonRoster == null) continue;
 
             RegisterExistingObject($"{nameof(Settlement.Party.PrisonRoster)}_{settlement.StringId}", settlement.Party.PrisonRoster);
+        }
+
+        var mapEvents = Campaign.Current?.MapEventManager?.MapEvents;
+        if (mapEvents == null) return;
+        foreach (var mapEvent in mapEvents)
+        {
+            int partyIndex = 1;
+            foreach (var side in mapEvent?._sides ?? Array.Empty<MapEventSide>())
+            {
+                if (side?.Parties == null) continue;
+                foreach (var party in side.Parties)
+                {
+                    string owner = $"{nameof(MapEventParty)}_{mapEvent.StringId}_{partyIndex++}";
+                    RegisterExistingObject($"{owner}_{nameof(MapEventParty.WoundedInBattle)}", party?._woundedInBattle);
+                    RegisterExistingObject($"{owner}_{nameof(MapEventParty.DiedInBattle)}", party?._diedInBattle);
+                    RegisterExistingObject($"{owner}_{nameof(MapEventParty.RoutedInBattle)}", party?._routedInBattle);
+                }
+            }
         }
     }
 

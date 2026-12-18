@@ -2,82 +2,86 @@
 using Common.Logging;
 using Common.Messaging;
 using Common.Network;
-using GameInterface.Services.ObjectManager;
+using Common.Util;
+using GameInterface.Services.Smithing.Interfaces;
 using GameInterface.Services.Smithing.Messages;
 using Serilog;
-using TaleWorlds.CampaignSystem.CampaignBehaviors;
 using TaleWorlds.Core;
-using TaleWorlds.Localization;
 using TaleWorlds.ObjectSystem;
 
-namespace GameInterface.Services.Smithing.Handlers
+namespace GameInterface.Services.Smithing.Handlers;
+
+internal class CraftingCampaignBehaviorWeaponNameHandler : IHandler
 {
-    internal class CraftingCampaignBehaviorWeaponNameHandler : IHandler
+    private static readonly ILogger Logger = LogManager.GetLogger<CraftingCampaignBehaviorWeaponNameHandler>();
+
+    private readonly IMessageBroker messageBroker;
+    private readonly INetwork network;
+    private readonly ICraftingCampaignBehaviorInterface craftingCampaignBehaviorInterface;
+
+    public CraftingCampaignBehaviorWeaponNameHandler(
+        IMessageBroker messageBroker,
+        INetwork network,
+        ICraftingCampaignBehaviorInterface craftingCampaignBehaviorInterface)
     {
-        private static readonly ILogger Logger = LogManager.GetLogger<CraftingCampaignBehaviorWeaponNameHandler>();
-        private readonly IMessageBroker messageBroker;
-        private readonly IObjectManager objectManager;
-        private readonly INetwork network;
+        this.messageBroker = messageBroker;
+        this.network = network;
+        this.craftingCampaignBehaviorInterface = craftingCampaignBehaviorInterface;
 
-        public CraftingCampaignBehaviorWeaponNameHandler(
-            IMessageBroker messageBroker,
-            IObjectManager objectManager,
-            INetwork network)
+        messageBroker.Subscribe<SetBehaviorCraftedWeaponName>(Handle_SetBehaviorCraftedWeaponName);
+        messageBroker.Subscribe<NetworkBehaviorSetCraftedWeaponNameServer>(Handle_NetworkBehaviorSetCraftedWeaponNameServer);
+        messageBroker.Subscribe<NetworkBehaviorSetCraftedWeaponNameClients>(Handle_NetworkBehaviorSetCraftedWeaponNameClients);
+    }
+
+    public void Dispose()
+    {
+        messageBroker.Unsubscribe<SetBehaviorCraftedWeaponName>(Handle_SetBehaviorCraftedWeaponName);
+        messageBroker.Unsubscribe<NetworkBehaviorSetCraftedWeaponNameServer>(Handle_NetworkBehaviorSetCraftedWeaponNameServer);
+        messageBroker.Unsubscribe<NetworkBehaviorSetCraftedWeaponNameClients>(Handle_NetworkBehaviorSetCraftedWeaponNameClients);
+    }
+
+    private void Handle_SetBehaviorCraftedWeaponName(MessagePayload<SetBehaviorCraftedWeaponName> obj)
+    {
+        // Send to server from client
+        NetworkBehaviorSetCraftedWeaponNameServer message = new(
+            obj.What.CraftedWeaponId,
+            obj.What.Name
+        );
+        network.SendAll(message);
+    }
+
+    private void Handle_NetworkBehaviorSetCraftedWeaponNameServer(MessagePayload<NetworkBehaviorSetCraftedWeaponNameServer> obj)
+    {
+        // obj.What.CraftedItemId
+        NetworkBehaviorSetCraftedWeaponNameClients nameChange = new(obj.What);
+
+        GameThread.RunSafe(() =>
         {
-            this.messageBroker = messageBroker;
-            this.objectManager = objectManager;
-            this.network = network;
-            messageBroker.Subscribe<BehaviorCraftedWeaponNameSet>(Handle);
-            messageBroker.Subscribe<NetworkBehaviorSetCraftedWeaponNameServer>(Handle);
-            messageBroker.Subscribe<NetworkBehaviorSetCraftedWeaponNameClients>(Handle);
-        }
-
-        public void Dispose()
-        {
-            messageBroker.Unsubscribe<BehaviorCraftedWeaponNameSet>(Handle);
-            messageBroker.Unsubscribe<NetworkBehaviorSetCraftedWeaponNameServer>(Handle);
-            messageBroker.Unsubscribe<NetworkBehaviorSetCraftedWeaponNameClients>(Handle);
-        }
-
-        private void Handle(MessagePayload<BehaviorCraftedWeaponNameSet> obj)
-        {
-            if (!objectManager.TryGetIdWithLogging(obj.What.CraftingCampaignBehavior, out var craftingCampaignBehaviorId)) return;
-
-            // Send to server from client
-            NetworkBehaviorSetCraftedWeaponNameServer message = new(
-                craftingCampaignBehaviorId,
-                obj.What.CraftedWeaponId,
-                obj.What.Name.ToString() ?? ""
-            );
-            network.SendAll(message);
-        }
-
-        private void Handle(MessagePayload<NetworkBehaviorSetCraftedWeaponNameServer> obj)
-        {
-            // Send from server to all clients
-            NetworkBehaviorSetCraftedWeaponNameClients nameChange = new(obj.What);
-            network.SendAll(nameChange);
             SetCraftedWeaponName(nameChange);
-        }
 
-        private void Handle(MessagePayload<NetworkBehaviorSetCraftedWeaponNameClients> obj)
-        {
-            SetCraftedWeaponName(obj.What);
-        }
+            // Send from server to all clients
+            network.SendAll(nameChange);
+        });
+    }
 
-        private void SetCraftedWeaponName(NetworkBehaviorSetCraftedWeaponNameClients obj)
+    private void Handle_NetworkBehaviorSetCraftedWeaponNameClients(MessagePayload<NetworkBehaviorSetCraftedWeaponNameClients> obj)
+    {
+        SetCraftedWeaponName(obj.What);
+    }
+
+    private void SetCraftedWeaponName(NetworkBehaviorSetCraftedWeaponNameClients obj)
+    {
+        GameThread.RunSafe(() =>
         {
-            if (!objectManager.TryGetObjectWithLogging(obj.CraftingCampaignBehaviorId, out CraftingCampaignBehavior craftingCampaignBehavior)) return;
+            if (!craftingCampaignBehaviorInterface.TryGetCraftingBehavior(out var craftingBehavior)) return;
+
             ItemObject mbCraftedWeapon = MBObjectManager.Instance.GetObject<ItemObject>(obj.CraftedWeaponId);
             if (mbCraftedWeapon == null) return;
 
-            if (craftingCampaignBehavior._craftedItemDictionary.TryGetValue(mbCraftedWeapon, out CraftingCampaignBehavior.CraftedItemInitializationData craftedItemInitializationData))
+            using (new AllowedThread())
             {
-                craftingCampaignBehavior._craftedItemDictionary[mbCraftedWeapon] = new CraftingCampaignBehavior.CraftedItemInitializationData(
-                    craftedItemInitializationData.CraftedData,
-                    new TextObject(obj.StringName),
-                    craftedItemInitializationData.Culture);
+                craftingBehavior.SetCraftedWeaponName(mbCraftedWeapon, obj.Name);
             }
-        }
+        });
     }
 }

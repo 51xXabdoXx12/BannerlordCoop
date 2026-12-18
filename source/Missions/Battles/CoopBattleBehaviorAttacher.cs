@@ -1,0 +1,50 @@
+﻿using Common.Logging;
+using Common.Messaging;
+using Common.Network;
+using GameInterface.Services.MapEvents;
+using Serilog;
+using System;
+using System.Collections.Generic;
+using TaleWorlds.MountAndBlade;
+
+namespace Missions.Battles;
+
+/// <inheritdoc cref="ICoopBattleBehaviorAttacher"/>
+internal class CoopBattleBehaviorAttacher : ICoopBattleBehaviorAttacher
+{
+    private static readonly ILogger Logger = LogManager.GetLogger<CoopBattleBehaviorAttacher>();
+    // Autofac-provided factory builds a fresh controller with its own mission lifetime.
+    private readonly Func<CoopBattleController> controllerFactory;
+    private readonly IMessageBroker messageBroker;
+    private readonly INetwork relayNetwork;
+
+    public CoopBattleBehaviorAttacher(
+        Func<CoopBattleController> controllerFactory,
+        IMessageBroker messageBroker,
+        INetwork relayNetwork)
+    {
+        this.controllerFactory = controllerFactory;
+        this.messageBroker = messageBroker;
+        this.relayNetwork = relayNetwork;
+    }
+
+    public void Attach(Mission mission)
+    {
+        var controller = controllerFactory();
+        var behaviors = new List<MissionBehavior> { controller };
+#if DEBUG
+        behaviors.Add(controller.SiegeInteractionDebugBehavior);
+#endif
+        behaviors.Add(controller.MapTimeView);
+        behaviors.Add(controller.PlayerNameplateView);
+        behaviors.Add(new BattleResultReadyLogic(
+            controller.ResultCommitter,
+            controller.SiegeEngineStateReporter,
+            messageBroker,
+            controller.Session,
+            controller.Deployment,
+            relayNetwork));
+        foreach (var behavior in behaviors) mission.AddMissionBehavior(behavior);
+        Logger.Information("[BattleSync] Attached coop battle behaviors to mission '{Scene}'", mission.SceneName);
+    }
+}

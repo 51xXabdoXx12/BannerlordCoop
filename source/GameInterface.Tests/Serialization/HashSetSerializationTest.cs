@@ -1,38 +1,19 @@
-﻿using GameInterface.Serialization;
+﻿using Autofac;
+using Common.Serialization;
+using GameInterface.Serialization;
+using GameInterface.Serialization.Native;
+using GameInterface.Tests.Bootstrap.Modules;
 using System.Collections.Generic;
 using Xunit;
-using GameInterface.Serialization.Native;
-using Autofac;
-using Common.Serialization;
-using GameInterface.Tests.Bootstrap.Modules;
 
 namespace GameInterface.Tests.Serialization.SerializerTests
 {
     public class HashSetSerializationTest
     {
-        IContainer container;
+        ILifetimeScope container;
         public HashSetSerializationTest()
         {
-            ContainerBuilder builder = new ContainerBuilder();
-
-            builder.RegisterModule<SerializationTestModule>();
-
-            container = builder.Build();
-        }
-
-        [Fact]
-        public void HashSet_Serialize()
-        {
-            HashSet<int> HashSet = new HashSet<int> { 1, 2, 3, 4, 5, 6, 7, 8 };
-
-            var factory = container.Resolve<IBinaryPackageFactory>();
-            EnumerableBinaryPackage package = new EnumerableBinaryPackage(HashSet, factory);
-
-            package.Pack();
-
-            byte[] bytes = BinaryFormatterSerializer.Serialize(package);
-
-            Assert.NotEmpty(bytes);
+            container = SerializationTestContainer.BeginScope();
         }
 
         [Fact]
@@ -45,11 +26,11 @@ namespace GameInterface.Tests.Serialization.SerializerTests
 
             package.Pack();
 
-            byte[] bytes = BinaryFormatterSerializer.Serialize(package);
+            byte[] bytes = BinaryPackageSerializer.Serialize(package);
 
             Assert.NotEmpty(bytes);
 
-            object obj = BinaryFormatterSerializer.Deserialize(bytes);
+            object obj = BinaryPackageSerializer.Deserialize(bytes);
 
             Assert.IsType<EnumerableBinaryPackage>(obj);
 

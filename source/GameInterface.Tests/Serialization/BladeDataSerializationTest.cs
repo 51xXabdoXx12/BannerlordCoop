@@ -1,11 +1,10 @@
 ﻿using Autofac;
+using Common.Serialization;
 using GameInterface.Serialization;
 using GameInterface.Serialization.External;
 using GameInterface.Tests.Bootstrap.Modules;
-using GameInterface.Tests.Bootstrap;
 using TaleWorlds.Core;
 using Xunit;
-using Common.Serialization;
 
 namespace GameInterface.Tests.Serialization.SerializerTests
 {
@@ -14,29 +13,10 @@ namespace GameInterface.Tests.Serialization.SerializerTests
     /// </summary>
     public class BladeDataSerializationTest
     {
-        IContainer container;
+        ILifetimeScope container;
         public BladeDataSerializationTest()
         {
-            ContainerBuilder builder = new ContainerBuilder();
-
-            builder.RegisterModule<SerializationTestModule>();
-
-            container = builder.Build();
-        }
-
-        [Fact]
-        public void BladeData_Serialize()
-        {
-            BladeData BladeData = new BladeData(CraftingPiece.PieceTypes.Blade, 1.1f);
-
-            var factory = container.Resolve<IBinaryPackageFactory>();
-            BladeDataBinaryPackage package = new BladeDataBinaryPackage(BladeData, factory);
-
-            package.Pack();
-
-            byte[] bytes = BinaryFormatterSerializer.Serialize(package);
-
-            Assert.NotEmpty(bytes);
+            container = SerializationTestContainer.BeginScope();
         }
 
         [Fact]
@@ -49,11 +29,11 @@ namespace GameInterface.Tests.Serialization.SerializerTests
 
             package.Pack();
 
-            byte[] bytes = BinaryFormatterSerializer.Serialize(package);
+            byte[] bytes = BinaryPackageSerializer.Serialize(package);
 
             Assert.NotEmpty(bytes);
 
-            object obj = BinaryFormatterSerializer.Deserialize(bytes);
+            object obj = BinaryPackageSerializer.Deserialize(bytes);
 
             Assert.IsType<BladeDataBinaryPackage>(obj);
 

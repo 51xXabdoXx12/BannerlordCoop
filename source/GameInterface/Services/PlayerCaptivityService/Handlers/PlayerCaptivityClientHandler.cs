@@ -1,11 +1,13 @@
-using Common;
+﻿using Common;
 using Common.Logging;
 using Common.Messaging;
 using Common.Network;
 using Common.Util;
+using GameInterface.Services.MobileParties.Extensions;
 using GameInterface.Services.ObjectManager;
 using GameInterface.Services.PlayerCaptivityService.Messages;
 using Serilog;
+using System;
 using TaleWorlds.CampaignSystem;
 using TaleWorlds.CampaignSystem.Encounters;
 using TaleWorlds.CampaignSystem.GameMenus;
@@ -26,6 +28,10 @@ namespace GameInterface.Services.PlayerCaptivityService.Handlers;
 /// the battle.</item>
 /// <item><see cref="EndPlayerCaptivityAttempted"/> — a local captivity menu option ended captivity;
 /// ask the server to release the hero.</item>
+/// <item><see cref="EndCaptivityAttempted"/> — the player chose to release another hero; ask the
+/// server to apply the release.</item>
+/// <item><see cref="PrisonerLiberationAttempted"/> — the player liberated a prisoner through the
+/// post-battle conversation; ask the server to apply the relation reward.</item>
 /// <item><see cref="NetworkPlayerCaptivityEnded"/> — the server confirmed the release; leave the
 /// captivity menus.</item>
 /// </list>
@@ -52,7 +58,9 @@ internal class PlayerCaptivityClientHandler : IHandler
         messageBroker.Subscribe<PlayerCaptivityChanged>(Handle_PlayerCaptivityChanged);
         messageBroker.Subscribe<PlayerSurrendered>(Handle_PlayerSurrendered);
         messageBroker.Subscribe<EndPlayerCaptivityAttempted>(Handle_EndPlayerCaptivityAttempted);
+        messageBroker.Subscribe<EndCaptivityAttempted>(Handle_EndCaptivityAttempted);
         messageBroker.Subscribe<NetworkPlayerCaptivityEnded>(Handle_NetworkPlayerCaptivityEnded);
+        messageBroker.Subscribe<NetworkPlayerCaptivityReleasePositionSet>(Handle_NetworkPlayerCaptivityReleasePositionSet);
     }
 
     public void Dispose()
@@ -60,7 +68,9 @@ internal class PlayerCaptivityClientHandler : IHandler
         messageBroker.Unsubscribe<PlayerCaptivityChanged>(Handle_PlayerCaptivityChanged);
         messageBroker.Unsubscribe<PlayerSurrendered>(Handle_PlayerSurrendered);
         messageBroker.Unsubscribe<EndPlayerCaptivityAttempted>(Handle_EndPlayerCaptivityAttempted);
+        messageBroker.Unsubscribe<EndCaptivityAttempted>(Handle_EndCaptivityAttempted);
         messageBroker.Unsubscribe<NetworkPlayerCaptivityEnded>(Handle_NetworkPlayerCaptivityEnded);
+        messageBroker.Unsubscribe<NetworkPlayerCaptivityReleasePositionSet>(Handle_NetworkPlayerCaptivityReleasePositionSet);
     }
 
     /// <summary>
@@ -75,7 +85,7 @@ internal class PlayerCaptivityClientHandler : IHandler
 
         var captorParty = payload.What.CaptorParty;
 
-        GameLoopRunner.RunOnMainThread(() =>
+        GameThread.Run(() =>
         {
             if (Campaign.Current is null) return;
 
@@ -113,6 +123,9 @@ internal class PlayerCaptivityClientHandler : IHandler
         playerCaptivity._captorParty = captorParty;
         playerCaptivity._captorParty.SetAsCameraFollowParty();
         playerCaptivity._captorParty.UpdateVisibilityAndInspected(MobileParty.MainParty.Position, 0f);
+
+        // Same as the vanilla CaptorParty setter, the visibility sweep skips a captor because its visibility is persistent
+        if (captorParty.IsMobile) captorParty.MobileParty.IsVisible = true;
 
         // Mirror native menu activation: switch when a menu is already open (e.g. the post-battle
         // encounter menu), otherwise activate a fresh one. A bare SwitchToMenu does nothing when no
@@ -167,8 +180,36 @@ internal class PlayerCaptivityClientHandler : IHandler
 
         PlayerCaptivityLogger.Debug("Handle_PlayerSurrendered: requesting surrender of party={PartyId} in mapEvent={MapEventId}",
             playerPartyId, mapEventId);
+        Logger.Information(
+            "[PvPBattleEncounterTrace] Client submitting battle encounter surrender request; playerPartyId={PlayerPartyId} mapEventId={MapEventId} menu={Menu} encounter={Encounter} captive={Captive}",
+            playerPartyId,
+            mapEventId,
+            Campaign.Current?.CurrentMenuContext?.GameMenu?.StringId ?? "<none>",
+            PlayerEncounter.Current != null,
+            PlayerCaptivity.IsCaptive);
 
         network.SendAll(new NetworkPlayerSurrendered(playerPartyId, mapEventId));
+    }
+
+    /// <summary>
+    /// A local conversation or screen released another hero; forward the intent to the server and
+    /// remove that hero from the local post-battle queue so the conversation does not reopen.
+    /// </summary>
+    private void Handle_EndCaptivityAttempted(MessagePayload<EndCaptivityAttempted> payload)
+    {
+        if (ModInformation.IsServer) return;
+
+        var data = payload.What;
+
+        if (!objectManager.TryGetIdWithLogging(data.Prisoner, out string prisonerId)) return;
+
+        string facilitatorId = null;
+        if (data.Facilitator != null && !objectManager.TryGetIdWithLogging(data.Facilitator, out facilitatorId)) return;
+
+        network.SendAll(new NetworkEndCaptivityAttempted(prisonerId, data.Detail, facilitatorId, data.ShowNotification));
+
+        PlayerEncounter.Current?._capturedAlreadyPrisonerHeroes?
+            .RemoveAll(element => element.Character?.HeroObject == data.Prisoner);
     }
 
     /// <summary>
@@ -185,23 +226,37 @@ internal class PlayerCaptivityClientHandler : IHandler
         PlayerCaptivityLogger.Debug("Handle_EndPlayerCaptivityAttempted (client): hero={HeroId} detail={Detail} facilitator={FacilitatorId}",
             data.PlayerHero?.StringId, data.Detail, data.Facilitator?.StringId);
 
-        if (!objectManager.TryGetIdWithLogging(data.PlayerHero, out string heroId)) return;
+        // Reading the captivity state and the main party, then forwarding the request and clearing the
+        // local captivity state, all touch game state the main-thread tick also touches, so defer the
+        // apply to the game loop. Ids are resolved inside the lambda so a deferred create that lands
+        // first is visible, and the forward to the server goes out from the main thread after the read.
+        GameThread.Run(() =>
+        {
+            try
+            {
+                if (!objectManager.TryGetIdWithLogging(data.PlayerHero, out string heroId)) return;
 
-        var playerParty = MobileParty.MainParty;
-        if (!objectManager.TryGetIdWithLogging(playerParty, out string partyId)) return;
+                var playerParty = MobileParty.MainParty;
+                if (!objectManager.TryGetIdWithLogging(playerParty, out string partyId)) return;
 
-        string facilitatorId = null;
-        if (data.Facilitator != null && !objectManager.TryGetIdWithLogging(data.Facilitator, out facilitatorId)) return;
-        int ransomAmount = Campaign.Current.PlayerCaptivity.CurrentRansomAmount;
+                string facilitatorId = null;
+                if (data.Facilitator != null && !objectManager.TryGetIdWithLogging(data.Facilitator, out facilitatorId)) return;
+                int ransomAmount = Campaign.Current.PlayerCaptivity.CurrentRansomAmount;
 
-        var message = new NetworkEndPlayerCaptivityAttempted(heroId, partyId, playerParty.Position, data.Detail, facilitatorId, ransomAmount);
-        network.SendAll(message);
+                var message = new NetworkEndPlayerCaptivityAttempted(heroId, partyId, playerParty.Position, data.Detail, facilitatorId, ransomAmount);
+                network.SendAll(message);
 
-        var playerCaptivity = Campaign.Current.PlayerCaptivity;
+                var playerCaptivity = Campaign.Current.PlayerCaptivity;
 
-        playerCaptivity._captorParty = null;
-        playerCaptivity.CountOfOffers = 0;
-        playerCaptivity.CurrentRansomAmount = 0;
+                playerCaptivity._captorParty = null;
+                playerCaptivity.CountOfOffers = 0;
+                playerCaptivity.CurrentRansomAmount = 0;
+            }
+            catch (Exception e)
+            {
+                Logger.Error(e, "Failed to apply {Message}", nameof(EndPlayerCaptivityAttempted));
+            }
+        });
     }
 
     /// <summary>
@@ -214,7 +269,7 @@ internal class PlayerCaptivityClientHandler : IHandler
 
         PlayerCaptivityLogger.Debug("Handle_NetworkPlayerCaptivityEnded (client): leaving captivity menus/encounter");
 
-        GameLoopRunner.RunOnMainThread(() =>
+        GameThread.Run(() =>
         {
             if (PlayerEncounter.Current != null)
             {
@@ -230,5 +285,33 @@ internal class PlayerCaptivityClientHandler : IHandler
                 GameMenu.ExitToLast();
             }
         });
+    }
+
+    private void Handle_NetworkPlayerCaptivityReleasePositionSet(MessagePayload<NetworkPlayerCaptivityReleasePositionSet> payload)
+    {
+        if (ModInformation.IsServer) return;
+
+        var playerPartyId = payload.What.PlayerPartyId;
+        var releasePosition = payload.What.ReleasePosition;
+
+        GameThread.RunSafe(() =>
+        {
+            if (!objectManager.TryGetObjectWithLogging<MobileParty>(playerPartyId, out var playerParty))
+                return;
+
+            using (new AllowedThread())
+            {
+                playerParty.Position = releasePosition;
+                playerParty.SetMoveModeHold();
+                playerParty.ResetNavigationToHold();
+
+                if (!playerParty.IsCurrentlyAtSea)
+                {
+                    playerParty.Party.UpdateVisibilityAndInspected(playerParty.Position);
+                }
+
+                playerParty.Party.SetVisualAsDirty();
+            }
+        }, context: $"set released player party position {playerPartyId}");
     }
 }

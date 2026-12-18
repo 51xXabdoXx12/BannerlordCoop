@@ -1,5 +1,6 @@
-using Common.Messaging;
+﻿using Common.Messaging;
 using Common.Network;
+using Coop.Core.Server.Services.Save;
 using GameInterface.Registry;
 using GameInterface.Services.GameState.Interfaces;
 using GameInterface.Services.Modules;
@@ -19,6 +20,7 @@ public class ServerContext
         IMessageBroker messageBroker,
         INetwork network,
         IRegistryManager registryManager,
+        ILoadedSaveRepairer loadedSaveRepairer,
         IModuleValidator moduleValidator,
         IModuleInfoProvider moduleInfoProvider,
         IGameStateInterface gameStateInterface,
@@ -27,6 +29,7 @@ public class ServerContext
         MessageBroker = messageBroker;
         Network = network;
         RegistryManager = registryManager;
+        LoadedSaveRepairer = loadedSaveRepairer;
         ModuleValidator = moduleValidator;
         ModuleInfoProvider = moduleInfoProvider;
         GameStateInterface = gameStateInterface;
@@ -36,6 +39,7 @@ public class ServerContext
     public IMessageBroker MessageBroker { get; }
     public INetwork Network { get; }
     public IRegistryManager RegistryManager { get; }
+    public ILoadedSaveRepairer LoadedSaveRepairer { get; }
     public IModuleValidator ModuleValidator { get; }
     public IModuleInfoProvider ModuleInfoProvider { get; }
     public IGameStateInterface GameStateInterface { get; }

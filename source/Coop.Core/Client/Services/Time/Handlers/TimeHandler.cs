@@ -2,12 +2,15 @@
 using Common.Messaging;
 using Common.Network;
 using Coop.Core.Server.Services.Time.Messages;
+using GameInterface.Configuration;
+using GameInterface.Services.AdvancedStart.Interfaces;
 using GameInterface.Services.GameDebug.Messages;
 using GameInterface.Services.Heroes.Enum;
 using GameInterface.Services.Heroes.Interaces;
 using GameInterface.Services.Heroes.Messages;
 using GameInterface.Services.MapEvents;
 using Serilog;
+using TaleWorlds.Localization;
 
 namespace Coop.Core.Client.Services.Time.Handlers
 {
@@ -18,21 +21,24 @@ namespace Coop.Core.Client.Services.Time.Handlers
     {
         private static readonly ILogger Logger = LogManager.GetLogger<TimeHandler>();
 
+        private static TextObject HostOnlyTimeControlsMessage =>
+            new TextObject("{=str_coop_time_host_only_controls}Only the host can pause or change the game speed on this server.");
+
         private readonly IMessageBroker messageBroker;
         private readonly INetwork network;
         private readonly ITimeControlInterface timeControlInterface;
-        private TimeControlLockState timeControlLockState = TimeControlLockState.Unlocked;
+        private readonly IAdvancedStartInterface advancedStartInterface;
         private MapEventFastForwardState mapEventState = MapEventFastForwardState.NotBlocked;
 
-        public TimeHandler(IMessageBroker messageBroker, INetwork network, ITimeControlInterface timeControlInterface)
+        public TimeHandler(IMessageBroker messageBroker, INetwork network, ITimeControlInterface timeControlInterface,
+            IAdvancedStartInterface advancedStartInterface)
         {
             this.messageBroker = messageBroker;
             this.network = network;
             this.timeControlInterface = timeControlInterface;
-            this.timeControlInterface.AddUnpausePolicy(TimeControlLockPolicy);
+            this.advancedStartInterface = advancedStartInterface;
             messageBroker.Subscribe<TimeSpeedChangedAttempted>(Handle_TimeSpeedChanged);
             messageBroker.Subscribe<NetworkChangeTimeControlMode>(Handle_NetworkTimeSpeedChanged);
-            messageBroker.Subscribe<NetworkTimeControlLockChanged>(Handle_NetworkTimeControlLockChanged);
             messageBroker.Subscribe<NetworkMapEventLockChanged>(Handle_NetworkMapEventLockChanged);
         }
 
@@ -40,31 +46,38 @@ namespace Coop.Core.Client.Services.Time.Handlers
         {
             messageBroker.Unsubscribe<TimeSpeedChangedAttempted>(Handle_TimeSpeedChanged);
             messageBroker.Unsubscribe<NetworkChangeTimeControlMode>(Handle_NetworkTimeSpeedChanged);
-            messageBroker.Unsubscribe<NetworkTimeControlLockChanged>(Handle_NetworkTimeControlLockChanged);
             messageBroker.Unsubscribe<NetworkMapEventLockChanged>(Handle_NetworkMapEventLockChanged);
-            timeControlInterface.RemoveUnpausePolicy(TimeControlLockPolicy);
         }
 
         internal void Handle_TimeSpeedChanged(MessagePayload<TimeSpeedChangedAttempted> obj)
         {
             var newMode = obj.What.NewControlMode;
 
-            if (timeControlLockState.IsLocked && newMode != TimeControlEnum.Pause)
+            // Nothing to revert here, the time buttons show the server's mode again on the next tick
+            if (!ModConfigProvider.ModOptions.AllowClientTimeControls)
             {
-                messageBroker.Publish(this, new SendInformationMessage(timeControlLockState.LoadingMessage));
+                messageBroker.Publish(this, new ShowLocalizedInformation(HostOnlyTimeControlsMessage));
                 return;
             }
 
             if (mapEventState.IsBlocked && newMode == TimeControlEnum.Play_2x)
             {
-                messageBroker.Publish(this, new SendInformationMessage(mapEventState.BlockedMessage));
+                messageBroker.Publish(this, new ShowLocalizedInformation(mapEventState.BlockedMessage));
                 return;
             }
 
             Logger.Verbose("Client changing time to {mode} from server", newMode);
 
             var payload = new NetworkRequestTimeSpeedChange(newMode);
-            network.SendAll(payload);
+
+            if (newMode == TimeControlEnum.Pause)
+            {
+                network.SendAll(payload);
+                return;
+            }
+
+            // The first resume locks world-changing starts for later joiners, so the player confirms it first.
+            advancedStartInterface.RunAfterFirstResumeConfirmed(() => network.SendAll(payload));
         }
 
         internal void Handle_NetworkMapEventLockChanged(MessagePayload<NetworkMapEventLockChanged> obj)
@@ -72,14 +85,10 @@ namespace Coop.Core.Client.Services.Time.Handlers
             var wasBlocked = mapEventState.IsBlocked;
             mapEventState = MapEventFastForwardState.FromNetworkMessage(obj.What);
 
-            if (mapEventState.IsBlocked && !wasBlocked)
-            {
-                messageBroker.Publish(this, new SendInformationMessage(MapEventTimeControlMessages.FastForwardDisabled));
-            }
-            else if (!mapEventState.IsBlocked && wasBlocked)
-            {
-                messageBroker.Publish(this, new SendInformationMessage(MapEventTimeControlMessages.FastForwardEnabled));
-            }
+            TextObject notice = MapEventTimeControlMessages.ForLockChange(wasBlocked, mapEventState.IsBlocked);
+            if (notice == null) return;
+
+            messageBroker.Publish(this, new ShowLocalizedInformation(notice));
         }
 
         internal void Handle_NetworkTimeSpeedChanged(MessagePayload<NetworkChangeTimeControlMode> obj)
@@ -91,53 +100,13 @@ namespace Coop.Core.Client.Services.Time.Handlers
             timeControlInterface.ClientSetTimeControl(newMode);
         }
 
-        internal void Handle_NetworkTimeControlLockChanged(MessagePayload<NetworkTimeControlLockChanged> obj)
-        {
-            timeControlLockState = TimeControlLockState.FromNetworkMessage(obj.What);
-
-            if (timeControlLockState.IsLocked)
-            {
-                timeControlInterface.ClientSetTimeControl(TimeControlEnum.Pause);
-            }
-        }
-
-        private bool TimeControlLockPolicy()
-        {
-            return timeControlLockState.IsLocked == false;
-        }
-
-        private readonly struct TimeControlLockState
-        {
-            public static TimeControlLockState Unlocked => new TimeControlLockState(false, 0);
-
-            public bool IsLocked { get; }
-            public int LoadingPlayers { get; }
-            public string LoadingMessage => "Time controls disabled, " + LoadingPlayers + " player(s) are currently joining the game";
-
-            private TimeControlLockState(bool isLocked, int loadingPlayers)
-            {
-                IsLocked = isLocked;
-                LoadingPlayers = loadingPlayers;
-            }
-
-            public static TimeControlLockState FromNetworkMessage(NetworkTimeControlLockChanged message)
-            {
-                if (message.IsLocked == false)
-                {
-                    return Unlocked;
-                }
-
-                return new TimeControlLockState(true, message.LoadingPlayers);
-            }
-        }
-
         private readonly struct MapEventFastForwardState
         {
             public static MapEventFastForwardState NotBlocked => new MapEventFastForwardState(0);
 
             public int PlayersInMapEvent { get; }
             public bool IsBlocked => PlayersInMapEvent > 0;
-            public string BlockedMessage => MapEventTimeControlMessages.FastForwardBlocked(PlayersInMapEvent);
+            public TextObject BlockedMessage => MapEventTimeControlMessages.FastForwardBlocked(PlayersInMapEvent);
 
             private MapEventFastForwardState(int playersInMapEvent)
             {

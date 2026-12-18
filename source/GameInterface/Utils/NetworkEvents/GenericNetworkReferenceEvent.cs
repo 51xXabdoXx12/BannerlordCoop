@@ -2,9 +2,9 @@
 {
     public abstract record GenericNetworkReferenceEvent<TInstance, TValue> : GenericNetworkEvent<TInstance, TValue>
     {
-        public abstract string ValueId { get; set; }
+        public abstract uint ValueId { get; set; }
 
-        protected GenericNetworkReferenceEvent(string instanceId, string valueId) : base(instanceId)
+        protected GenericNetworkReferenceEvent(uint instanceId, uint valueId) : base(instanceId)
         {
             ValueId = valueId;
         }

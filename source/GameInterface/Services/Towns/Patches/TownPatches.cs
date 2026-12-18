@@ -3,7 +3,6 @@ using Common.Messaging;
 using Common.Util;
 using GameInterface.Policies;
 using GameInterface.Services.Towns.Messages;
-using GameInterface.Utils;
 using HarmonyLib;
 using System.Collections.Generic;
 using System.Reflection;
@@ -39,7 +38,7 @@ namespace GameInterface.Services.Towns.Patches
 
         public static void ChangeTownGovernor(Town town, Hero governor)
         {
-            GameLoopRunner.RunOnMainThread(() =>
+            GameThread.Run(() =>
             {
                 using (new AllowedThread())
                 {
@@ -65,7 +64,7 @@ namespace GameInterface.Services.Towns.Patches
 
         public static void ChangeTownLastCapturedBy(Town town, Clan lastCapturedBy)
         {
-            GameLoopRunner.RunOnMainThread(() =>
+            GameThread.Run(() =>
             {
                 using (new AllowedThread())
                 {
@@ -77,7 +76,7 @@ namespace GameInterface.Services.Towns.Patches
 
         public static void ChangeTownInRebelliousState(Town town, bool inRebelliousState)
         {
-            GameLoopRunner.RunOnMainThread(() =>
+            GameThread.Run(() =>
             {
                 town.InRebelliousState = inRebelliousState;
             });
@@ -85,7 +84,7 @@ namespace GameInterface.Services.Towns.Patches
 
         public static void ChangeTownGarrisonAutoRecruitmentIsEnabled(Town town, bool garrisonAutoRecruitmentIsEnabled)
         {
-            GameLoopRunner.RunOnMainThread(() =>
+            GameThread.Run(() =>
             {
                 town.GarrisonAutoRecruitmentIsEnabled = garrisonAutoRecruitmentIsEnabled;
             });
@@ -107,7 +106,7 @@ namespace GameInterface.Services.Towns.Patches
 
         public static void ChangeTradeTaxAccumulated(Town town, int tradeTaxAccumulated)
         {
-            GameLoopRunner.RunOnMainThread(() =>
+            GameThread.Run(() =>
             {
                 using (new AllowedThread())
                 {
@@ -131,7 +130,7 @@ namespace GameInterface.Services.Towns.Patches
 
         public static void ChangeSetSoldItems(Town town, IEnumerable<Town.SellLog> logList)
         {
-            GameLoopRunner.RunOnMainThread(() =>
+            GameThread.Run(() =>
             {
                 using (new AllowedThread())
                 {

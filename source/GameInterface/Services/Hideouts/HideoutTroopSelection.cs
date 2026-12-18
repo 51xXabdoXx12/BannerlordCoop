@@ -1,0 +1,158 @@
+﻿using GameInterface.Services.MapEvents.TroopSupply;
+using GameInterface.Services.ObjectManager;
+using GameInterface.Services.Players;
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using TaleWorlds.CampaignSystem.MapEvents;
+using TaleWorlds.CampaignSystem.Party;
+using TaleWorlds.CampaignSystem.Settlements;
+using TaleWorlds.Core;
+
+namespace GameInterface.Services.Hideouts;
+
+public interface IHideoutTroopSelection : IGameAbstraction
+{
+    bool TrySelect(Settlement settlement, MobileParty party, string controllerId, int escortLimit,
+        IReadOnlyList<TroopSelectionEntry> requested,
+        out TroopSelectionEntry[] accepted, out int remaining);
+    int GetRemaining(Settlement settlement, int defaultLimit);
+    bool HasSelection(Settlement settlement, MobileParty party);
+    void CancelUnbound(Settlement settlement, MobileParty party);
+    void BindMapEvent(Settlement settlement, MapEvent mapEvent);
+    void FilterReserve(MapEvent mapEvent, MapEventParty party, List<TroopReserveEntry> entries);
+    void ForgetMapEvent(MapEvent mapEvent);
+}
+
+/// <summary>One escort budget per hideout attempt, fixed by the first accepted player's native allowance.</summary>
+public sealed class HideoutTroopSelection : IHideoutTroopSelection
+{
+    private sealed class Attempt
+    {
+        public int Limit;
+        public int Used;
+        public MapEvent MapEvent;
+        public readonly Dictionary<string, TroopSelectionEntry[]> Parties = new();
+    }
+
+    private readonly IObjectManager objectManager;
+    private readonly IPlayerManager playerManager;
+    private readonly ITroopSelectionRules rules;
+    private readonly Dictionary<Settlement, Attempt> attempts = new();
+    private readonly object gate = new();
+
+    public HideoutTroopSelection(IObjectManager objectManager, IPlayerManager playerManager, ITroopSelectionRules rules)
+    {
+        this.objectManager = objectManager;
+        this.playerManager = playerManager;
+        this.rules = rules;
+    }
+
+    public bool TrySelect(Settlement settlement, MobileParty party, string controllerId, int escortLimit,
+        IReadOnlyList<TroopSelectionEntry> requested,
+        out TroopSelectionEntry[] accepted, out int remaining)
+    {
+        accepted = Array.Empty<TroopSelectionEntry>();
+        remaining = GetRemaining(settlement, escortLimit);
+        if (settlement?.IsHideout != true || party == null || requested == null || escortLimit < 0 ||
+            !objectManager.TryGetId(party, out var partyId) ||
+            !playerManager.TryGetPlayer(controllerId, out var player) || player.MobilePartyId != partyId ||
+            string.IsNullOrEmpty(player.CharacterObjectId))
+            return false;
+
+        lock (gate)
+        {
+            attempts.TryGetValue(settlement, out var attempt);
+            if (attempt != null && attempt.Parties.TryGetValue(partyId, out var existing))
+            {
+                accepted = existing.ToArray();
+                remaining = attempt.Limit - attempt.Used;
+                return true;
+            }
+
+            remaining = attempt == null ? escortLimit : attempt.Limit - attempt.Used;
+            var healthy = rules.CountHealthy(party, player.CharacterObjectId);
+            if (!rules.TryAccept(healthy, player.CharacterObjectId, remaining, requested, out var selection, out var escorts))
+                return false;
+
+            if (attempt == null)
+            {
+                attempt = new Attempt { Limit = escortLimit };
+                attempts.Add(settlement, attempt);
+            }
+            accepted = selection;
+            attempt.Parties.Add(partyId, accepted.ToArray());
+            attempt.Used += escorts;
+            remaining = attempt.Limit - attempt.Used;
+            return true;
+        }
+    }
+
+    public int GetRemaining(Settlement settlement, int defaultLimit)
+    {
+        lock (gate)
+            return settlement != null && attempts.TryGetValue(settlement, out var attempt)
+                ? attempt.Limit - attempt.Used
+                : Math.Max(0, defaultLimit);
+    }
+
+    public bool HasSelection(Settlement settlement, MobileParty party)
+    {
+        if (settlement == null || party == null || !objectManager.TryGetId(party, out var partyId))
+            return false;
+        lock (gate)
+            return attempts.TryGetValue(settlement, out var attempt) && attempt.Parties.ContainsKey(partyId);
+    }
+
+    public void CancelUnbound(Settlement settlement, MobileParty party)
+    {
+        if (settlement == null || party == null || !objectManager.TryGetId(party, out var partyId)) return;
+        lock (gate)
+        {
+            if (!attempts.TryGetValue(settlement, out var attempt) || attempt.MapEvent != null ||
+                !attempt.Parties.TryGetValue(partyId, out var selection))
+                return;
+
+            attempt.Used -= selection.Sum(entry => entry.Count) - 1;
+            attempt.Parties.Remove(partyId);
+            if (attempt.Parties.Count == 0) attempts.Remove(settlement);
+        }
+    }
+
+    public void BindMapEvent(Settlement settlement, MapEvent mapEvent)
+    {
+        if (settlement == null || mapEvent == null) return;
+        lock (gate)
+            if (attempts.TryGetValue(settlement, out var attempt) && attempt.MapEvent == null)
+                attempt.MapEvent = mapEvent;
+    }
+
+    public void FilterReserve(MapEvent mapEvent, MapEventParty party, List<TroopReserveEntry> entries)
+    {
+        if (!mapEvent.IsHideoutBattle || party.Party?.Side != BattleSideEnum.Attacker) return;
+        lock (gate)
+        {
+            var settlement = mapEvent.MapEventSettlement;
+            var mobileParty = party.Party.MobileParty;
+            if (settlement == null || mobileParty == null ||
+                !attempts.TryGetValue(settlement, out var attempt) || !ReferenceEquals(attempt.MapEvent, mapEvent) ||
+                !objectManager.TryGetId(mobileParty, out var partyId) ||
+                !attempt.Parties.TryGetValue(partyId, out var selection))
+            {
+                entries.Clear();
+                return;
+            }
+
+            rules.TrimReserve(entries, selection);
+        }
+    }
+
+    public void ForgetMapEvent(MapEvent mapEvent)
+    {
+        if (mapEvent == null) return;
+        lock (gate)
+            foreach (var settlement in attempts.Where(pair => ReferenceEquals(pair.Value.MapEvent, mapEvent))
+                         .Select(pair => pair.Key).ToArray())
+                attempts.Remove(settlement);
+    }
+}

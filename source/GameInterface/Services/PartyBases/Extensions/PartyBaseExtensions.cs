@@ -1,10 +1,6 @@
-﻿using Common.Extensions;
-using SandBox.View.Map;
+﻿using GameInterface.Services.MobileParties.Extensions;
 using SandBox.View.Map.Managers;
 using SandBox.View.Map.Visuals;
-using System;
-using System.Collections.Generic;
-using System.Reflection;
 using TaleWorlds.CampaignSystem.Party;
 
 namespace GameInterface.Services.PartyBases.Extensions;
@@ -18,6 +14,13 @@ public static class PartyBaseExtensions
         if (MobilePartyVisualManager.Current == null) return null;
 
         return MobilePartyVisualManager.Current._partiesAndVisuals.TryGetValue(partyBase, out var partyVisual) ? partyVisual : null;
+    }
+
+    public static bool IsPlayerParty(this PartyBase party)
+    {
+        if (party?.MobileParty == null) return false;
+
+        return party.MobileParty.IsPlayerParty();
     }
 
     public static string GetPartyName(this PartyBase party)

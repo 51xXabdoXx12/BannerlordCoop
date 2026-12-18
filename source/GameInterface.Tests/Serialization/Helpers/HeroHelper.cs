@@ -1,17 +1,13 @@
 ﻿using Common.Extensions;
-using Common.Util;
 using GameInterface.Services.ObjectManager;
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Reflection;
 using System.Runtime.Serialization;
-using System.Text;
-using System.Threading.Tasks;
 using TaleWorlds.CampaignSystem;
 using TaleWorlds.CampaignSystem.Actions;
 using TaleWorlds.CampaignSystem.CharacterDevelopment;
-using TaleWorlds.CampaignSystem.Extensions;
+using TaleWorlds.CampaignSystem.Naval;
 using TaleWorlds.CampaignSystem.Party;
 using TaleWorlds.CampaignSystem.Party.PartyComponents;
 using TaleWorlds.CampaignSystem.Roster;
@@ -57,6 +53,7 @@ internal class HeroHelper
         hero._battleEquipment = (Equipment)FormatterServices.GetUninitializedObject(typeof(Equipment));
         hero._civilianEquipment = (Equipment)FormatterServices.GetUninitializedObject(typeof(Equipment));
         hero._stealthEquipment = (Equipment)FormatterServices.GetUninitializedObject(typeof(Equipment));
+        hero._partyConfiguration = new PartyConfiguration { CanJoinArmy = false, CanRaid = true, CanDonateTroopsToGarrison = false, CanHaveFleet = true };
         hero.CaptivityStartTime = new CampaignTime();
         hero.PreferredUpgradeFormation = ReflectionExtensions.Random<FormationClass>();
         hero._heroState = ReflectionExtensions.Random<Hero.CharacterStates>();
@@ -278,6 +275,7 @@ internal class HeroHelper
             partyBase.PrisonRoster = new TroopRoster();
 
             partyBase.ItemRoster = new ItemRoster();
+            partyBase._ships = new MBList<Ship>();
 
             partyBase.CustomName = party.Name;
             partyBase.CustomBanner = new Banner();

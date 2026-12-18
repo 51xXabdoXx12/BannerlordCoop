@@ -1,14 +1,10 @@
-﻿using Common.Logging;
-using Common.Messaging;
-using GameInterface.Services.HeroDevelopers.Messages;
+﻿using Common;
+using Common.Logging;
+using GameInterface.Policies;
 using HarmonyLib;
 using Serilog;
-using System;
-using System.Collections.Generic;
-using System.Text;
 using TaleWorlds.CampaignSystem.CharacterDevelopment;
 using TaleWorlds.Core;
-using TaleWorlds.Library;
 
 namespace GameInterface.Services.HeroDevelopers.Patches
 {
@@ -17,18 +13,17 @@ namespace GameInterface.Services.HeroDevelopers.Patches
     {
         private static readonly ILogger Logger = LogManager.GetLogger<HeroDeveloper>();
 
-        [HarmonyPatch("SetSkillXp")]
+        [HarmonyPatch(nameof(HeroDeveloper.SetSkillXp))]
         [HarmonyPrefix]
-        public static bool SetSkillXp(ref HeroDeveloper __instance, PropertyObject skill, float value)
+        public static bool SetSkillXpPrefix(ref HeroDeveloper __instance, PropertyObject skill, float value)
         {
-            SkillObject skillObject = (SkillObject) skill;
+            // Call original if we call this function
+            if (CallOriginalPolicy.IsOriginalAllowed()) return true;
 
-            // Publish message with data
-            var message = new SkillXpSet(__instance, skillObject, value);
-            MessageBroker.Instance.Publish(__instance, message);
+            // Don't allow clients to change skill xp
+            if (ModInformation.IsClient) return false;
 
-            // Skip original to override original client saving
-            return false;
+            return true;
         }
     }
 }

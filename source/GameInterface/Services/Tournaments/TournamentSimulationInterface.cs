@@ -1,0 +1,94 @@
+using Common.Util;
+using GameInterface.Services.Tournaments.Data;
+using SandBox.Tournaments.MissionLogics;
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using TaleWorlds.CampaignSystem;
+using TaleWorlds.Core;
+
+namespace GameInterface.Services.Tournaments;
+
+public sealed partial class TournamentGameInterface
+{
+    public bool TrySimulateCurrentMatchUnbiased(
+        TournamentSessionSnapshot snapshot,
+        TournamentSimulationInput input,
+        out string[] winnerTeamIds)
+    {
+        winnerTeamIds = null;
+        if (Campaign.Current?.Models?.TournamentModel == null)
+            return false;
+
+        var rankedTeams = new List<KeyValuePair<TournamentTeamData, float>>();
+        var contestants = snapshot.Contestants.ToDictionary(contestant => contestant.SlotId);
+        foreach (TournamentTeamData team in input.EligibleTeams)
+        {
+            float simulationScore = 0f;
+            foreach (string slotId in team.ParticipantSlotIds)
+            {
+                if (!contestants.TryGetValue(slotId, out var contestant) ||
+                    !objectManager.TryGetObject(contestant.CharacterId, out CharacterObject character))
+                {
+                    return false;
+                }
+
+                float characterScore = Campaign.Current.Models.TournamentModel
+                    .GetTournamentSimulationScore(character);
+                simulationScore += characterScore * (0.75f + (0.25f * MBRandom.RandomFloat));
+            }
+            rankedTeams.Add(new KeyValuePair<TournamentTeamData, float>(team, simulationScore));
+        }
+
+        winnerTeamIds = rankedTeams
+            .OrderByDescending(team => team.Value)
+            .Take(input.WinnerTeamCount)
+            .Select(team => team.Key.TeamId)
+            .ToArray();
+        return true;
+    }
+
+    public bool TryGetBetQuote(
+        TournamentSessionSnapshot snapshot,
+        Hero hero,
+        string slotId,
+        out TournamentBetQuote quote)
+    {
+        quote = null;
+        if (snapshot == null ||
+            hero?.CharacterObject == null ||
+            string.IsNullOrEmpty(slotId) ||
+            Game.Current == null ||
+            !TryHydrateRounds(snapshot, out var rounds, out var participants, out _) ||
+            !TryFindCurrentMatch(snapshot, rounds, out var roundIndex, out _) ||
+            !participants.TryGetValue(slotId, out var playerParticipant) ||
+            playerParticipant.Character != hero.CharacterObject ||
+            !snapshot.Rounds[roundIndex].Matches
+                .First(match => match.MatchId == snapshot.CurrentMatchId)
+                .Teams.Any(team => team.ParticipantSlotIds.Contains(slotId)))
+        {
+            return false;
+        }
+
+        var behavior = ObjectHelper.SkipConstructor<TournamentBehavior>();
+        behavior.Rounds = rounds;
+        behavior._participants = participants.Values.ToArray();
+        behavior.CurrentRoundIndex = roundIndex;
+        behavior.IsPlayerParticipating = true;
+        behavior.IsPlayerEliminated = false;
+
+        // CalculateBet has no player parameter, so scope its single-player global to the authenticated bettor.
+        BasicCharacterObject previousPlayerTroop = Game.Current.PlayerTroop;
+        try
+        {
+            Game.Current.PlayerTroop = hero.CharacterObject;
+            behavior.CalculateBet();
+            quote = new TournamentBetQuote(behavior.GetMaximumBet(), behavior.BetOdd);
+            return true;
+        }
+        finally
+        {
+            Game.Current.PlayerTroop = previousPlayerTroop;
+        }
+    }
+}

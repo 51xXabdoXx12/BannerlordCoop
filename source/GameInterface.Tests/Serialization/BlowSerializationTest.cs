@@ -1,16 +1,10 @@
 ﻿using Autofac;
+using Common.Serialization;
 using GameInterface.Serialization;
 using GameInterface.Serialization.External;
 using GameInterface.Tests.Bootstrap.Modules;
-using GameInterface.Tests.Bootstrap;
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Text;
-using System.Threading.Tasks;
 using TaleWorlds.MountAndBlade;
 using Xunit;
-using Common.Serialization;
 
 namespace GameInterface.Tests.Serialization.SerializerTests
 {
@@ -19,29 +13,10 @@ namespace GameInterface.Tests.Serialization.SerializerTests
     /// </summary>
     public class BlowSerializationTest
     {
-        IContainer container;
+        ILifetimeScope container;
         public BlowSerializationTest()
         {
-            ContainerBuilder builder = new ContainerBuilder();
-
-            builder.RegisterModule<SerializationTestModule>();
-
-            container = builder.Build();
-        }
-
-        [Fact]
-        public void Blow_Serialize()
-        {
-            Blow blow = new Blow();
-
-            var factory = container.Resolve<IBinaryPackageFactory>();
-            BlowBinaryPackage package = new BlowBinaryPackage(blow, factory);
-
-            package.Pack();
-
-            byte[] bytes = BinaryFormatterSerializer.Serialize(package);
-
-            Assert.NotEmpty(bytes);
+            container = SerializationTestContainer.BeginScope();
         }
 
         [Fact]
@@ -86,12 +61,12 @@ namespace GameInterface.Tests.Serialization.SerializerTests
 
             package.Pack();
 
-            byte[] bytes = BinaryFormatterSerializer.Serialize(package);
+            byte[] bytes = BinaryPackageSerializer.Serialize(package);
 
             Assert.NotEmpty(bytes);
 
             var deserializedFactory = container.Resolve<IBinaryPackageFactory>();
-            var blowBinaryPackage = BinaryFormatterSerializer.Deserialize<BlowBinaryPackage>(bytes);
+            var blowBinaryPackage = BinaryPackageSerializer.Deserialize<BlowBinaryPackage>(bytes);
             blowBinaryPackage.BinaryPackageFactory = deserializedFactory;
 
             var deserializeFactory = container.Resolve<IBinaryPackageFactory>();

@@ -1,40 +1,22 @@
-﻿using Xunit;
-using System.Runtime.Serialization;
-using GameInterface.Serialization.External;
-using GameInterface.Serialization;
-using TaleWorlds.CampaignSystem.Party;
-using Autofac;
+﻿using Autofac;
 using Common.Serialization;
+using GameInterface.Serialization;
+using GameInterface.Serialization.External;
 using GameInterface.Tests.Bootstrap.Modules;
-using GameInterface.Tests.Bootstrap;
+using System.Runtime.Serialization;
+using TaleWorlds.CampaignSystem.Naval;
+using TaleWorlds.CampaignSystem.Party;
+using TaleWorlds.Library;
+using Xunit;
 
 namespace GameInterface.Tests.Serialization.SerializerTests
 {
     public class PartyBaseSerializationTest
     {
-        IContainer container;
+        ILifetimeScope container;
         public PartyBaseSerializationTest()
         {
-            ContainerBuilder builder = new ContainerBuilder();
-
-            builder.RegisterModule<SerializationTestModule>();
-
-            container = builder.Build();
-        }
-
-        [Fact]
-        public void PartyBase_Serialize()
-        {
-            PartyBase testPartyObject = (PartyBase)FormatterServices.GetUninitializedObject(typeof(PartyBase));
-
-            var factory = container.Resolve<IBinaryPackageFactory>();
-            PartyBaseBinaryPackage package = new PartyBaseBinaryPackage(testPartyObject, factory);
-
-            package.Pack();
-
-            byte[] bytes = BinaryFormatterSerializer.Serialize(package);
-
-            Assert.NotEmpty(bytes);
+            container = SerializationTestContainer.BeginScope();
         }
 
         [Fact]
@@ -50,11 +32,11 @@ namespace GameInterface.Tests.Serialization.SerializerTests
 
             package.Pack();
 
-            byte[] bytes = BinaryFormatterSerializer.Serialize(package);
+            byte[] bytes = BinaryPackageSerializer.Serialize(package);
 
             Assert.NotEmpty(bytes);
 
-            object obj = BinaryFormatterSerializer.Deserialize(bytes);
+            object obj = BinaryPackageSerializer.Deserialize(bytes);
 
             Assert.IsType<PartyBaseBinaryPackage>(obj);
 
@@ -65,6 +47,25 @@ namespace GameInterface.Tests.Serialization.SerializerTests
 
             Assert.Equal(testPartyObject.RemainingFoodPercentage, returnedPartyObject.RemainingFoodPercentage);
             Assert.Equal(testPartyObject.Index, returnedPartyObject.Index);
+        }
+
+        [Fact]
+        public void PartyBase_Unpack_KeepsAnEmptyShipList()
+        {
+            PartyBase testPartyObject = (PartyBase)FormatterServices.GetUninitializedObject(typeof(PartyBase));
+            // A new character's party has the empty list its constructor made.
+            testPartyObject._ships = new MBList<Ship>();
+
+            var factory = container.Resolve<IBinaryPackageFactory>();
+            PartyBaseBinaryPackage package = new PartyBaseBinaryPackage(testPartyObject, factory);
+            package.Pack();
+            var returnedPackage = (PartyBaseBinaryPackage)BinaryPackageSerializer.Deserialize(BinaryPackageSerializer.Serialize(package));
+
+            PartyBase returnedPartyObject = returnedPackage.Unpack<PartyBase>(container.Resolve<IBinaryPackageFactory>());
+
+            // A joining player's start gives ships straight after the unpack.
+            Assert.NotNull(returnedPartyObject.Ships);
+            Assert.Empty(returnedPartyObject.Ships);
         }
     }
 }

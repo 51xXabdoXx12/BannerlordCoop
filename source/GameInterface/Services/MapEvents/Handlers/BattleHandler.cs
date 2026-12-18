@@ -2,25 +2,33 @@
 using Common.Logging;
 using Common.Messaging;
 using Common.Network;
+using Common.Network.Messages;
 using Common.Util;
 using Coop.Core.Server.Services.Time.Messages;
+using GameInterface.Configuration;
 using GameInterface.Services.GameDebug.Messages;
 using GameInterface.Services.Heroes.Enum;
 using GameInterface.Services.Heroes.Interaces;
 using GameInterface.Services.Heroes.Messages;
+using GameInterface.Services.MapEventParties;
+using GameInterface.Services.MapEventParties.Messages;
 using GameInterface.Services.MapEvents.Logging;
 using GameInterface.Services.MapEvents.Messages;
 using GameInterface.Services.MapEvents.Messages.Leave;
 using GameInterface.Services.MapEvents.Messages.Start;
+using GameInterface.Services.MobileParties.Extensions;
 using GameInterface.Services.ObjectManager;
 using GameInterface.Services.Players;
+using GameInterface.Services.Players.Data;
 using LiteNetLib;
 using Serilog;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using TaleWorlds.CampaignSystem;
+using TaleWorlds.CampaignSystem.Actions;
 using TaleWorlds.CampaignSystem.Encounters;
 using TaleWorlds.CampaignSystem.GameMenus;
 using TaleWorlds.CampaignSystem.Map;
@@ -29,6 +37,7 @@ using TaleWorlds.CampaignSystem.Party;
 using TaleWorlds.Core;
 using TaleWorlds.Library;
 using TaleWorlds.MountAndBlade;
+using TaleWorlds.Localization;
 
 namespace GameInterface.Services.MapEvents.Handlers;
 
@@ -47,16 +56,6 @@ internal class BattleHandler : IHandler
     // detect when fast-forward becomes (un)available and to keep clients informed.
     private int lastBroadcastPlayersInMapEvent;
 
-    // Exclusive upper bound for the terrain seed, preserving the range of the original
-    // client-side MBRandom.RandomInt(10000) roll this replaces.
-    private const int MaxTerrainSeed = 10000;
-
-    // Server-side: terrain seed chosen once per map event and reused for every client
-    // that opens the same battle, so they all use the same terrain seed. Keyed by
-    // map event id; the entry is evicted when the event finalizes.
-    private readonly ConcurrentDictionary<string, int> mapEventTerrainSeeds = new ConcurrentDictionary<string, int>();
-    private readonly Random terrainSeedRandom = new Random();
-
     public BattleHandler(
         IMessageBroker messageBroker,
         IObjectManager objectManager,
@@ -72,20 +71,15 @@ internal class BattleHandler : IHandler
         this.playerRegistry = playerRegistry;
         this.timeControlInterface = timeControlInterface;
         messageBroker.Subscribe<PlayerJoinedBattle>(Handle_PlayerJoinedBattle);
-
-        messageBroker.Subscribe<MapEventFinalizeAttempted>(Handle_MapEventFinalizeAttempted);
-        messageBroker.Subscribe<NetworkMapEventFinalizeAttempted>(Handle_NetworkMapEventFinalizeAttempted);
-        messageBroker.Subscribe<NetworkMapEventFinalized>(Handle_NetworkMapEventFinalized);
+        messageBroker.Subscribe<PlayerReconnectedToMapEvent>(Handle_PlayerReconnectedToMapEvent);
 
         messageBroker.Subscribe<MapEventInvolvedPartiesAdded>(Handle_MapEventInvolvedPartiesAdded);
-        messageBroker.Subscribe<NetworkAddInvolvedParties>(Handle_NetworkAddInvolvedParties);
 
-        messageBroker.Subscribe<AttackMissionAttempted>(Handle_AttackMissionAttempted);
-        messageBroker.Subscribe<NetworkAttackMissionAttempted>(Handle_NetworkAttackMissionAttempted);
-        messageBroker.Subscribe<NetworkStartAttackMission>(Handle_NetworkStartAttackMission);
+        messageBroker.Subscribe<NetworkBattleModeSet>(Handle_NetworkBattleModeSet);
 
         messageBroker.Subscribe<MapEventFinalized>(Handle_MapEventFinalized);
         messageBroker.Subscribe<TimeSpeedChangedAttempted>(Handle_TimeSpeedChangedAttempted);
+        messageBroker.Subscribe<PlayerDisconnected>(Handle_PlayerDisconnected);
 
         timeControlInterface.AddFastForwardPolicy(FastForwardWhilePlayerInMapEventPolicy);
     }
@@ -93,202 +87,59 @@ internal class BattleHandler : IHandler
     public void Dispose()
     {
         messageBroker.Unsubscribe<PlayerJoinedBattle>(Handle_PlayerJoinedBattle);
-
-        messageBroker.Unsubscribe<MapEventFinalizeAttempted>(Handle_MapEventFinalizeAttempted);
-        messageBroker.Unsubscribe<NetworkMapEventFinalizeAttempted>(Handle_NetworkMapEventFinalizeAttempted);
-        messageBroker.Unsubscribe<NetworkMapEventFinalized>(Handle_NetworkMapEventFinalized);
+        messageBroker.Unsubscribe<PlayerReconnectedToMapEvent>(Handle_PlayerReconnectedToMapEvent);
 
         messageBroker.Unsubscribe<MapEventInvolvedPartiesAdded>(Handle_MapEventInvolvedPartiesAdded);
-        messageBroker.Unsubscribe<NetworkAddInvolvedParties>(Handle_NetworkAddInvolvedParties);
 
-        messageBroker.Unsubscribe<AttackMissionAttempted>(Handle_AttackMissionAttempted);
-        messageBroker.Unsubscribe<NetworkAttackMissionAttempted>(Handle_NetworkAttackMissionAttempted);
-        messageBroker.Unsubscribe<NetworkStartAttackMission>(Handle_NetworkStartAttackMission);
+        messageBroker.Unsubscribe<NetworkBattleModeSet>(Handle_NetworkBattleModeSet);
 
         messageBroker.Unsubscribe<MapEventFinalized>(Handle_MapEventFinalized);
         messageBroker.Unsubscribe<TimeSpeedChangedAttempted>(Handle_TimeSpeedChangedAttempted);
+        messageBroker.Unsubscribe<PlayerDisconnected>(Handle_PlayerDisconnected);
 
         timeControlInterface.RemoveFastForwardPolicy(FastForwardWhilePlayerInMapEventPolicy);
     }
 
-    private void Handle_AttackMissionAttempted(MessagePayload<AttackMissionAttempted> payload)
+    /// <summary>
+    /// [Client] The server claimed a map event for a battle-resolution mode. If the local player's own party is in
+    /// that event, record the mode (<see cref="BattleModeRegistry"/>) so the encounter menu greys out the wrong-mode
+    /// options (<see cref="Patches.BattleModeEncounterOptionsPatch"/>). Clients not in the event ignore it.
+    /// </summary>
+    private void Handle_NetworkBattleModeSet(MessagePayload<NetworkBattleModeSet> payload)
     {
-        if (!objectManager.TryGetIdWithLogging(payload.What.MapEvent, out string mapEventId))
-            return;
+        if (ModInformation.IsServer) return;
 
-        mapEventLogger.DebugMapEvent(payload.What.MapEvent, "Handling attack mission attempted for map event");
+        var mapEventId = payload.What.MapEventId;
+        var mode = (BattleStartMode)payload.What.Mode;
 
-        var message = new NetworkAttackMissionAttempted(mapEventId);
-        network.SendAll(message);
-    }
-
-    private void Handle_NetworkAttackMissionAttempted(MessagePayload<NetworkAttackMissionAttempted> payload)
-    {
-        if (!objectManager.TryGetObject(payload.What.MapEventId, out MapEvent mapEvent))
-            return;
-
-        mapEventLogger.DebugMapEvent(mapEvent, "Handling network attack mission attempted for map event. Making sides mission-ready and replying with mission start");
-
-        foreach(var side in mapEvent._sides)
+        GameThread.RunSafe(() =>
         {
-            side.MakeReadyForMission(null);
-        }
-
-        // Roll the terrain seed once for this map event and reuse it for every client
-        // that opens the battle, so they all use the same terrain seed. The seed is
-        // chosen server-side and carried in the message instead of rolled per machine.
-        var randomTerrainSeed = mapEventTerrainSeeds.GetOrAdd(payload.What.MapEventId, _ => RollTerrainSeed());
-
-        var message = new NetworkStartAttackMission(randomTerrainSeed);
-        network.Send(payload.Who as NetPeer, message);
-    }
-
-    private int RollTerrainSeed()
-    {
-        // This runs on the network thread, so it avoids MBRandom, which mutates the
-        // game's shared main-thread RNG state. System.Random is not thread-safe, so
-        // the shared instance is guarded.
-        lock (terrainSeedRandom)
-        {
-            return terrainSeedRandom.Next(MaxTerrainSeed);
-        }
-    }
-
-    private void Handle_NetworkStartAttackMission(MessagePayload<NetworkStartAttackMission> payload)
-    {
-        // Opening a mission pushes a screen, and ScreenManager only tolerates screen
-        // changes from the main thread; doing it from the network thread races its
-        // layer lists and crashes the game.
-        var randomTerrainSeed = payload.What.RandomTerrainSeed;
-        GameLoopRunner.RunOnMainThread(() => OpenAttackMission(randomTerrainSeed));
-    }
-
-    private static void OpenAttackMission(int randomTerrainSeed)
-    {
-        try
-        {
-            // The encounter can end (or another mission can open) between the server
-            // round-trip and this running, so everything the mission depends on is
-            // re-validated here rather than at message arrival.
-            if (Campaign.Current == null)
+            // A retreat briefly tears down the local encounter before reopening its menu. Apply an id-scoped clear
+            // even while neither local encounter reference points at the event, otherwise the mission mode sticks.
+            if (mode == BattleStartMode.Unclaimed)
             {
-                Logger.Warning("Received {Message} but the campaign was not loaded, not opening battle mission", nameof(NetworkStartAttackMission));
+                if (BattleModeRegistry.End(mapEventId))
+                    RefreshCurrentEncounterMenu();
                 return;
             }
 
-            var battle = PlayerEncounter.Battle;
-            if (battle == null)
-            {
-                Logger.Warning("Received {Message} but PlayerEncounter.Battle was null, not opening battle mission", nameof(NetworkStartAttackMission));
+            if (!objectManager.TryGetObject(mapEventId, out MapEvent mapEvent) || mapEvent == null)
                 return;
-            }
 
-            // A finalized battle keeps PlayerEncounter.Battle set but releases the
-            // main party from the map event, which the mission setup dereferences.
-            if (MobileParty.MainParty?.MapEvent == null)
-            {
-                Logger.Warning("Received {Message} but the main party is no longer in a map event, not opening battle mission", nameof(NetworkStartAttackMission));
+            if (MobileParty.MainParty?.MapEvent != mapEvent && PlayerEncounter.Battle != mapEvent)
                 return;
-            }
 
-            // Pressing attack again while the request is in flight produces a second
-            // mission start; opening on top of the running mission corrupts the game
-            // state stack. MissionState.Current is set synchronously by the state
-            // push, unlike Mission.Current which is only set on the mission's first
-            // tick, so it also covers two mission starts queued in the same frame.
-            if (MissionState.Current != null)
-            {
-                Logger.Warning("Received {Message} but a mission is already open, not opening battle mission", nameof(NetworkStartAttackMission));
-                return;
-            }
-
-            bool isNavalEncounter = PlayerEncounter.IsNavalEncounter();
-            CampaignVec2 position = MobileParty.MainParty.Position;
-
-            IMapScene mapSceneWrapper = Campaign.Current.MapSceneWrapper;
-            MapPatchData mapPatchAtPosition = mapSceneWrapper.GetMapPatchAtPosition(position);
-
-
-            string battleScene = Campaign.Current.Models.SceneModel.GetBattleSceneForMapPatch(mapPatchAtPosition, isNavalEncounter);
-            MissionInitializerRecord rec2 = new MissionInitializerRecord(battleScene);
-            TerrainType faceTerrainType2 = Campaign.Current.MapSceneWrapper.GetFaceTerrainType(MobileParty.MainParty.CurrentNavigationFace);
-            rec2.TerrainType = (int)faceTerrainType2;
-            rec2.DamageToFriendsMultiplier = Campaign.Current.Models.DifficultyModel.GetPlayerTroopsReceivedDamageMultiplier();
-            rec2.DamageFromPlayerToFriendsMultiplier = Campaign.Current.Models.DifficultyModel.GetPlayerTroopsReceivedDamageMultiplier();
-            rec2.NeedsRandomTerrain = false;
-            rec2.PlayingInCampaignMode = true;
-
-            // Seed chosen server-side and carried in NetworkStartAttackMission so every
-            // client uses the same terrain seed for this battle.
-            rec2.RandomTerrainSeed = randomTerrainSeed;
-            rec2.AtmosphereOnCampaign = Campaign.Current.Models.MapWeatherModel.GetAtmosphereModel(MobileParty.MainParty.Position);
-            rec2.SceneHasMapPatch = true;
-            rec2.DecalAtlasGroup = 2;
-            rec2.PatchCoordinates = mapPatchAtPosition.normalizedCoordinates;
-            position = battle.AttackerSide.LeaderParty.Position;
-            Vec2 v2 = position.ToVec2();
-            position = battle.DefenderSide.LeaderParty.Position;
-            rec2.PatchEncounterDir = (v2 - position.ToVec2()).Normalized();
-
-            CampaignMission.OpenBattleMission(rec2);
-        }
-        catch (Exception e)
-        {
-            // GameLoopRunner runs queued actions unguarded, so a throw from here
-            // would escape into the game's main tick and crash it.
-            Logger.Error(e, "Failed to open the battle mission for {Message}", nameof(NetworkStartAttackMission));
-        }
-    }
-
-    private void Handle_MapEventFinalizeAttempted(MessagePayload<MapEventFinalizeAttempted> payload)
-    {
-
-        if (!objectManager.TryGetIdWithLogging(payload.What.MapEvent, out string mapEventId))
-            return;
-
-        if (MapEventConfig.Debug)
-            mapEventLogger.DebugMapEvent(payload.What.MapEvent, "Map event finalize attempted. Sending network message to finalize map event on all clients.");
-
-        var message = new NetworkMapEventFinalizeAttempted(mapEventId);
-        network.SendAll(message);
-    }
-    private void Handle_NetworkMapEventFinalizeAttempted(MessagePayload<NetworkMapEventFinalizeAttempted> payload)
-    {
-        if (!objectManager.TryGetObjectWithLogging(payload.What.MapEventId, out MapEvent mapEvent))
-            return;
-
-        if (MapEventConfig.Debug)
-            mapEventLogger.DebugMapEvent(mapEvent, "Handling network map event finalize attempted. Finalizing map event.");
-
-        GameLoopRunner.RunOnMainThread(() =>
-        {
-            mapEvent.FinalizeEventAux();
-        }, blocking: true);
-        
-
-        var message = new NetworkMapEventFinalized();
-        network.Send(payload.Who as NetPeer, message);
-    }
-
-    private void Handle_NetworkMapEventFinalized(MessagePayload<NetworkMapEventFinalized> payload)
-    {
-        GameLoopRunner.RunOnMainThread(() =>
-        {
-            if (Campaign.Current == null) return;
-
-            // When this battle ended with the local player captured, the captivity flow owns the UI:
-            // PlayerCaptivityClientHandler has switched to the prisoner menu and leaves the encounter
-            // itself. Exiting menus here would close the capture screen.
-            if (PlayerCaptivity.IsCaptive) return;
-
-            if (PlayerEncounter.Current != null)
-            {
-                // TODO determine force out of settlement
-                PlayerEncounter.Finish(true);
-            }
-
-            GameMenu.ExitToLast();
+            BattleModeRegistry.Begin(mapEventId, mode);
+            RefreshCurrentEncounterMenu();
         });
+    }
+
+    private static void RefreshCurrentEncounterMenu()
+    {
+        var menuContext = Campaign.Current?.CurrentMenuContext;
+        // Reevaluate options without rerunning encounter initialization and its battle-state writes.
+        if (menuContext?.GameMenu?.StringId == "encounter")
+            Campaign.Current.GameMenuManager.RefreshMenuOptionConditions(menuContext);
     }
 
     private void Handle_MapEventInvolvedPartiesAdded(MessagePayload<MapEventInvolvedPartiesAdded> payload)
@@ -297,6 +148,10 @@ internal class BattleHandler : IHandler
         // during MapEvent.Initialize, or an already-running one as a reinforcement);
         // the joining party's MapEventSide is already set by this point, so the live
         // count is accurate.
+        // A replicated add runs the native add on a client too. Only the server sends rosters, or a
+        // client's copy would replace the server's.
+        if (ModInformation.IsClient) return;
+
         CapFastForwardForMapEvent();
         RefreshFastForwardState();
 
@@ -307,55 +162,68 @@ internal class BattleHandler : IHandler
         mapEventLogger.DebugMapEvent(message.MapEvent, "Map event involved parties added. Added party count: {AddedPartyCount}", message.AddedParties.Count());
 
         var partyIds = new List<string>();
+        var partyPositions = new List<CampaignVec2>();
 
         foreach (var addedParty in message.AddedParties)
         {
-            if (objectManager.TryGetIdWithLogging(addedParty, out var mapEventPartyId))
-            {
-                partyIds.Add(mapEventPartyId);
-            }
+            if (!objectManager.TryGetIdWithLogging(addedParty, out var mapEventPartyId))
+                continue;
+
+            partyIds.Add(mapEventPartyId);
+            // Capture the party's authoritative map position, in lockstep with the id and
+            // before the roster check below so the two arrays stay index-aligned. Settlement
+            // parties have no MobileParty; their slot is a default the client never applies.
+            partyPositions.Add(addedParty.Party.MobileParty?.Position ?? default);
+
+            // A player just created or joined this map event, so push every involved party's
+            // flattened roster to clients (AI-only battles never reach here). Clients need these to
+            // spawn troops in the mission; in-progress AI parties already have a roster built from
+            // server simulation. Per-troop changes after this are kept in sync incrementally.
+            if (addedParty._roster == null)
+                continue;
+
+            var flattenedTroops = FlattenedTroopSerializer.Serialize(addedParty._roster, objectManager);
+            network.SendAll(new NetworkUpdateMapEventParty(mapEventPartyId, flattenedTroops));
         }
 
         network.SendAll(new NetworkAddInvolvedParties(
             mapEventSideId,
-            partyIds.ToArray()
+            partyIds.ToArray(),
+            partyPositions.ToArray()
         ));
-    }
 
-    private void Handle_NetworkAddInvolvedParties(MessagePayload<NetworkAddInvolvedParties> payload)
-    {
-        var message = payload.What;
-
-        if (!objectManager.TryGetObjectWithLogging<MapEvent>(message.MapEventId, out var mapEvent))
-            return;
-
-        mapEventLogger.DebugMapEvent(mapEvent, "Handling network add involved parties. Party count: {MapEventPartyCount}", message.MapEventPartyIds.Length);
-
-        using (new AllowedThread())
+        // Tell any player parties just added to the battle to drop their "hold on" PvP popup — the battle menu
+        // blocks them now. Server-driven because this handler returns on a client, even when a replicated add
+        // raises MapEventInvolvedPartiesAdded there.
+        var playerPartyIds = new List<string>();
+        foreach (var addedParty in message.AddedParties)
         {
-            foreach (var mapEventPartyId in message.MapEventPartyIds)
-            {
-                if (!objectManager.TryGetObjectWithLogging<MapEventParty>(mapEventPartyId, out var mapEventParty))
-                    continue;
-
-                mapEventLogger.DebugMapEvent(mapEvent, "Adding involved map event party {MapEventPartyId} to troop upgrade tracker", mapEventPartyId);
-                mapEvent.TroopUpgradeTracker.AddParty(mapEventParty);
-            }
+            if (addedParty.Party?.MobileParty?.IsPlayerParty() == true && objectManager.TryGetId(addedParty.Party, out var playerPartyId))
+                playerPartyIds.Add(playerPartyId);
         }
+
+        if (playerPartyIds.Count > 0)
+            network.SendAll(new NetworkHidePvpPopup(playerPartyIds.ToArray()));
+
+        // The conversation is over once the battle map event forms, so release the PvP interaction block. Holding it
+        // longer re-blocks the parties (and hangs the encounter menu) when they later leave the map event; the map
+        // event itself keeps others out while the battle runs.
+        foreach (var id in playerPartyIds)
+            ConversationPartyTracker.Instance?.EndPvpConversation(id);
     }
 
     private void Handle_PlayerJoinedBattle(MessagePayload<PlayerJoinedBattle> payload)
     {
-        if (AllPlayersInMapEvents())
-        {
-            timeControlInterface.ServerSetTimeControl(TimeControlEnum.Pause);
-        }
-        else
-        {
-            // A player started a battle while others remain on the map.
-            CapFastForwardForMapEvent();
-        }
+        // A player started a battle: cap fast-forward while any player is in a map event. Pausing once EVERY
+        // player is occupied (in a map event, a settlement or the post battle screens) is handled separately by
+        // PlayerOccupancyPauseHandler.
+        CapFastForwardForMapEvent();
+        RefreshFastForwardState();
+    }
 
+    private void Handle_PlayerReconnectedToMapEvent(MessagePayload<PlayerReconnectedToMapEvent> payload)
+    {
+        CapFastForwardForMapEvent();
         RefreshFastForwardState();
     }
 
@@ -364,10 +232,6 @@ internal class BattleHandler : IHandler
         // A map event ended; its parties have left it, so re-evaluate whether
         // fast-forward should become available again.
         RefreshFastForwardState(finalizedMapEvent: payload.What.MapEvent);
-
-        // The battle is over, so drop its cached terrain seed.
-        if (objectManager.TryGetId(payload.What.MapEvent, out var mapEventId))
-            mapEventTerrainSeeds.TryRemove(mapEventId, out _);
     }
 
     private void Handle_TimeSpeedChangedAttempted(MessagePayload<TimeSpeedChangedAttempted> payload)
@@ -384,8 +248,17 @@ internal class BattleHandler : IHandler
         if (playersInMapEvent == 0)
             return;
 
-        messageBroker.Publish(this, new SendInformationMessage(
+        messageBroker.Publish(this, new ShowLocalizedInformation(
             MapEventTimeControlMessages.FastForwardBlocked(playersInMapEvent)));
+    }
+
+    private void Handle_PlayerDisconnected(MessagePayload<PlayerDisconnected> payload)
+    {
+        if (ModInformation.IsClient) return;
+
+        // PlayerPartyVisibilityHandler clears the peer association during the same broker publish. Queue the
+        // recount behind all disconnect subscribers so IsConnected observes the cleared association.
+        GameThread.RunSafe(() => RefreshFastForwardState());
     }
 
     /// <summary>
@@ -395,7 +268,7 @@ internal class BattleHandler : IHandler
     /// <param name="finalizedMapEvent">A map event being finalized, excluded from the count.</param>
     private void RefreshFastForwardState(MapEvent finalizedMapEvent = null)
     {
-        if (ModInformation.IsClient)
+        if (ModInformation.IsClient || !ModConfigProvider.ModOptions.SpeedLimitWhilePlayersInBattle)
             return;
 
         var count = CountPlayersInMapEvents(finalizedMapEvent);
@@ -408,10 +281,11 @@ internal class BattleHandler : IHandler
 
         network.SendAll(new NetworkMapEventLockChanged(count));
 
-        if (isBlocked && !wasBlocked)
-            messageBroker.Publish(this, new SendInformationMessage(MapEventTimeControlMessages.FastForwardDisabled));
-        else if (!isBlocked && wasBlocked)
-            messageBroker.Publish(this, new SendInformationMessage(MapEventTimeControlMessages.FastForwardEnabled));
+        TextObject notice = MapEventTimeControlMessages.ForLockChange(wasBlocked, isBlocked);
+        if (notice != null)
+        {
+            messageBroker.Publish(this, new ShowLocalizedInformation(notice));
+        }
     }
 
     /// <summary>
@@ -421,10 +295,10 @@ internal class BattleHandler : IHandler
     /// </summary>
     private void CapFastForwardForMapEvent()
     {
-        if (ModInformation.IsClient)
+        if (ModInformation.IsClient || !ModConfigProvider.ModOptions.SpeedLimitWhilePlayersInBattle)
             return;
 
-        if (timeControlInterface.GetTimeControl() == TimeControlEnum.Play_2x)
+        if (AnyPlayerInMapEvent() && timeControlInterface.GetTimeControl() == TimeControlEnum.Play_2x)
         {
             timeControlInterface.ServerSetTimeControl(TimeControlEnum.Play_1x);
         }
@@ -436,18 +310,7 @@ internal class BattleHandler : IHandler
     /// <returns>True if fast-forwarding is allowed, otherwise false</returns>
     private bool FastForwardWhilePlayerInMapEventPolicy()
     {
-        return AnyPlayerInMapEvent() == false;
-    }
-
-    private bool AllPlayersInMapEvents()
-    {
-        return playerRegistry.Players.All(player =>
-        {
-            if (!objectManager.TryGetObjectWithLogging<MobileParty>(player.MobilePartyId, out var playerParty))
-                return false;
-
-            return playerParty.MapEvent != null;
-        });
+        return !ModConfigProvider.ModOptions.SpeedLimitWhilePlayersInBattle || AnyPlayerInMapEvent() == false;
     }
 
     private bool AnyPlayerInMapEvent() => CountPlayersInMapEvents() > 0;
@@ -457,12 +320,25 @@ internal class BattleHandler : IHandler
         // Backs the fast-forward policy and messaging, which are evaluated on every
         // time-control change, so this uses the non-logging lookup to avoid spamming
         // the log when a party is momentarily unresolved.
-        return playerRegistry.Players.Count(player =>
+        return CountConnectedPlayersInMapEvents(playerRegistry.Players, playerRegistry.IsConnected, player =>
         {
             if (!objectManager.TryGetObject<MobileParty>(player.MobilePartyId, out var playerParty))
                 return false;
 
-            return playerParty.MapEvent != null && playerParty.MapEvent != excluding;
+            return IsFastForwardBlockingMapEvent(playerParty.MapEvent, excluding);
         });
+    }
+
+    internal static int CountConnectedPlayersInMapEvents(IEnumerable<Player> players,
+        Func<Player, bool> isConnected, Func<Player, bool> isInBlockingMapEvent)
+    {
+        return players.Count(player => isConnected(player) && isInBlockingMapEvent(player));
+    }
+
+    private static bool IsFastForwardBlockingMapEvent(MapEvent mapEvent, MapEvent excluding = null)
+    {
+        return mapEvent != null &&
+               mapEvent != excluding &&
+               !mapEvent.IsActiveSlowVillageRaid();
     }
 }

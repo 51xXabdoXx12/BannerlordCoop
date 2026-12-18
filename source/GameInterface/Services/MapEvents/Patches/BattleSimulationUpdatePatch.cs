@@ -1,6 +1,12 @@
-using Common;
+﻿using Common;
+using Common.Messaging;
+using GameInterface.Policies;
+using GameInterface.Services.MapEvents.Initialization;
+using GameInterface.Services.MapEvents.Messages.Start;
 using HarmonyLib;
 using TaleWorlds.CampaignSystem;
+using TaleWorlds.CampaignSystem.GameState;
+using TaleWorlds.CampaignSystem.MapEvents;
 
 namespace GameInterface.Services.MapEvents.Patches;
 
@@ -22,5 +28,46 @@ public class BattleSimulationUpdatePatch
 
         BattleSimulationReplay.Tick(__instance, dt);
         return false;
+    }
+
+    [HarmonyPatch(typeof(MapState), nameof(MapState.EndBattleSimulation))]
+    internal static class BattleSimulationEndPatch
+    {
+        [HarmonyPrefix]
+        private static void Prefix()
+        {
+            if (ModInformation.IsServer) return;
+
+            if (BattleSimulationReplay.TryRequestCancellation(out var mapEventId))
+            {
+                MessageBroker.Instance.Publish(typeof(BattleSimulationEndPatch), new RequestCancelBattleSimulation(mapEventId));
+            }
+        }
+    }
+}
+
+[HarmonyPatch(typeof(MapEvent), nameof(MapEvent.SimulateBattleRound))]
+internal class MapEventSimulationRoundPatch
+{
+    [HarmonyPrefix]
+    private static bool Prefix()
+    {
+        // Leaving any started encounter (village Leave included) runs one native round directly, bypassing
+        // BattleSimulation.Tick. Clients never simulate, so that parting round is skipped in co-op.
+        return CallOriginalPolicy.IsOriginalAllowed() || ModInformation.IsServer;
+    }
+}
+
+[HarmonyPatch(typeof(BattleSimulation), nameof(BattleSimulation.OnFinished))]
+internal class BattleSimulationFinishedPatch
+{
+    [HarmonyPostfix]
+    private static void Postfix()
+    {
+        if (ModInformation.IsServer) return;
+
+        // The scoreboard has closed, so the retained defeat can now end the encounter.
+        if (ContainerProvider.TryResolve<IMapEventInitializationBarrier>(out var barrier))
+            barrier.CompleteDeferredEncounterCleanup();
     }
 }

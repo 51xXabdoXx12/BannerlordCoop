@@ -1,18 +1,21 @@
 ﻿using ProtoBuf.Meta;
 using TaleWorlds.CampaignSystem;
-using TaleWorlds.CampaignSystem.Roster;
+using TaleWorlds.CampaignSystem.CharacterDevelopment;
+using TaleWorlds.CampaignSystem.Settlements;
 using TaleWorlds.Core;
 using TaleWorlds.Library;
 using TaleWorlds.Localization;
-using TaleWorlds.CampaignSystem.Issues;
-using TaleWorlds.CampaignSystem.CharacterDevelopment;
+using TaleWorlds.MountAndBlade;
 using static TaleWorlds.CampaignSystem.ExplainedNumber.StatExplainer;
 
 namespace GameInterface.Surrogates;
 
 public interface ISurrogateCollection { }
 
-internal class SurrogateCollection : ISurrogateCollection
+// Public so standalone flows that don't run GameInterfaceModule (the Missions test game managers, the
+// legacy MissionTestMod, the serialization unit tests) can register every surrogate in one call —
+// `new SurrogateCollection()` — instead of hand-listing them and referencing each surrogate type.
+public class SurrogateCollection : ISurrogateCollection
 {
     private static object _lock = new();
     public SurrogateCollection()
@@ -27,14 +30,20 @@ internal class SurrogateCollection : ISurrogateCollection
             AddSurrogate<ItemModifier, ItemModifierSurrogate>();
             AddSurrogate<TextObject, TextObjectSurrogate>();
             AddSurrogate<EquipmentElement, EquipmentElementSurrogate>();
+            AddSurrogate<Equipment, EquipmentSurrogate>();
             AddSurrogate<PropertyOwner<TraitObject>, PropertyOwnerSurrogate>();
             AddSurrogate<ItemRosterElement, ItemRosterElementSurrogate>();
+            AddSurrogate<ItemData, ItemDataSurrogate>();
 
             AddSurrogate<ExplainedNumber, ExplainedNumberSurrogate>();
             AddSurrogate<ExplainedNumber.StatExplainer, StatExplainerSurrogate>();
             AddSurrogate<ExplanationLine, ExplanationLineSurrogate>();
 
             AddSurrogate<Vec3, Vec3Surrogate>();
+            AddSurrogate<Mat3, Mat3Surrogate>();
+            AddSurrogate<MatrixFrame, MatrixFrameSurrogate>();
+            AddSurrogate<Blow, BlowSurrogate>();
+            AddSurrogate<AttackCollisionData, AttackCollisionDataSurrogate>();
             AddSurrogate<SunInformation, SunInformationSurrogate>();
             AddSurrogate<RainInformation, RainInformationSurrogate>();
             AddSurrogate<SnowInformation, SnowInformationSurrogate>();
@@ -47,6 +56,12 @@ internal class SurrogateCollection : ISurrogateCollection
             AddSurrogate<PostProcessInformation, PostProcessInformationSurrogate>();
             AddSurrogate<AtmosphereInfo, AtmosphereInfoSurrogate>();
             AddSurrogate<MissionInitializerRecord, MissionInitializerRecordSurrogate>();
+            AddSurrogate<WeaponComponentData, WeaponComponentDataSurrogate>();
+            AddSurrogate<Track, TrackSurrogate>();
+
+            AddSurrogate<BodyProperties, BodyPropertiesSurrogate>();
+            AddSurrogate<DynamicBodyProperties, DynamicBodyPropertiesSurrogate>();
+            AddSurrogate<StaticBodyProperties, StaticBodyPropertiesSurrogate>();
         }
     }
 

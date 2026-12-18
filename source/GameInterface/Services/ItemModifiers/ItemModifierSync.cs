@@ -1,13 +1,10 @@
 ﻿using GameInterface.AutoSync;
-using GameInterface.DynamicSync;
-using HarmonyLib;
-using TaleWorlds.Core;
 
 namespace GameInterface.Services.ItemModifiers;
 
-class ItemModifierSync : IDynamicSync
+class ItemModifierSync : IAutoSync
 {
-    public ItemModifierSync(DynamicSyncRegistry autoSyncBuilder)
+    public ItemModifierSync(AutoSyncRegistry autoSyncBuilder)
     {
         // TODO: Add remaining fields and properties
     }

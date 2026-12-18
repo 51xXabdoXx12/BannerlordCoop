@@ -1,135 +1,89 @@
-﻿using System;
-using Common;
-using Common.Logging;
+﻿using Common;
 using Common.Messaging;
-using Common.Network;
 using Common.Util;
+using GameInterface.Services.MobileParties.Messages;
 using GameInterface.Services.ObjectManager;
-using GameInterface.Services.PartyBases.Extensions;
+using GameInterface.Services.PartyVisuals.Extensions;
+using GameInterface.Services.PartyVisuals.Interfaces;
 using GameInterface.Services.PartyVisuals.Messages;
-using SandBox.View.Map.Managers;
-using SandBox.View.Map.Visuals;
-using Serilog;
+using GameInterface.Services.UI.Messages;
 using TaleWorlds.CampaignSystem.Party;
 
 namespace GameInterface.Services.PartyVisuals.Handlers;
 
+/// <summary>Applies replicated party visuals, forwards headless party destruction and keeps map nameplates in step.</summary>
 public class PartyVisualLifetimeHandler : IHandler
 {
-    private static readonly ILogger Logger = LogManager.GetLogger<PartyVisualLifetimeHandler>();
-
     private readonly IMessageBroker messageBroker;
-    private readonly INetwork network;
     private readonly IObjectManager objectManager;
+    private readonly IPartyVisualInterface partyVisuals;
 
-
-    public PartyVisualLifetimeHandler(IMessageBroker messageBroker, INetwork network, IObjectManager objectManager)
+    public PartyVisualLifetimeHandler(
+        IMessageBroker messageBroker,
+        IObjectManager objectManager,
+        IPartyVisualInterface partyVisuals)
     {
         this.messageBroker = messageBroker;
-        this.network = network;
         this.objectManager = objectManager;
-        messageBroker.Subscribe<PartyVisualCreated>(Handle);
+        this.partyVisuals = partyVisuals;
         messageBroker.Subscribe<NetworkCreatePartyVisual>(Handle);
-        messageBroker.Subscribe<PartyVisualDestroyed>(Handle);
+        messageBroker.Subscribe<MobilePartyDestroyed>(Handle);
         messageBroker.Subscribe<NetworkDestroyPartyVisual>(Handle);
+        messageBroker.Subscribe<SwitchedPlayer>(Handle);
     }
 
     public void Dispose()
     {
-        messageBroker.Unsubscribe<PartyVisualCreated>(Handle);
         messageBroker.Unsubscribe<NetworkCreatePartyVisual>(Handle);
-        messageBroker.Unsubscribe<PartyVisualDestroyed>(Handle);
+        messageBroker.Unsubscribe<MobilePartyDestroyed>(Handle);
         messageBroker.Unsubscribe<NetworkDestroyPartyVisual>(Handle);
-    }
-
-
-    private void Handle(MessagePayload<PartyVisualCreated> payload)
-    {
-        if (!objectManager.AddNewObject(payload.What.MobilePartyVisual, out var visualId))
-            return;
-
-        if (!objectManager.TryGetIdWithLogging(payload.What.PartyBase, out string partyBaseId))
-            return;
-
-        network.SendAll(new NetworkCreatePartyVisual(visualId, partyBaseId));
+        messageBroker.Unsubscribe<SwitchedPlayer>(Handle);
     }
 
     private void Handle(MessagePayload<NetworkCreatePartyVisual> payload)
     {
-        if (payload.What.PartyBaseId == null) return;
-
-        if (!objectManager.TryGetObjectWithLogging<PartyBase>(payload.What.PartyBaseId, out var partyBase))
-            return;
-
-        // No visuals manager (headless server / tests): nothing to render, and the object manager
-        // does not need to track the visual there. Real clients register it on the main thread below.
-        if (MobilePartyVisualManager.Current == null)
-            return;
-
-        var partyVisualId = payload.What.PartyVisualId;
-
-        // Normal client: the map visuals manager mutates its party list and builds native visual
-        // entities here, while its OnTick walks that same list in parallel on the main thread.
-        // Doing this on the network thread races that tick and corrupts memory, so marshal it onto
-        // the main thread. Re-read Current there: it can be torn down or replaced (campaign exit,
-        // save reload, mission entry) between this enqueue and the queued action running.
-        GameLoopRunner.RunOnMainThread(() =>
+        // Resolve the handle behind party registration on the same game-thread queue.
+        GameThread.RunSafe(() =>
         {
+            if (!objectManager.TryGetObjectWithLogging<MobileParty>(payload.What.MobilePartyHandle, out var mobileParty))
+                return;
+
             using (new AllowedThread())
             {
-                try
-                {
-                    var visualManager = MobilePartyVisualManager.Current;
-                    if (visualManager == null) return;
-
-                    visualManager.AddNewPartyVisualForParty(partyBase.MobileParty);
-                    objectManager.AddExisting(partyVisualId, partyBase.GetPartyVisual());
-                }
-                catch (Exception ex)
-                {
-                    Logger.Error(ex, "Failed to create party visual {VisualId}", partyVisualId);
-                }
+                // A recreated model needs a refresh even if the previous model cleared the dirty flag.
+                mobileParty.Party.SetVisualAsDirty();
+                mobileParty.CreateNewPartyVisual();
+                // A naval visual only builds its ship while the party is marked dirty, which the party's old visual already cleared
+                mobileParty.SetNavalVisualAsDirty();
             }
-        });
+
+            // A party coming back can miss the visibility event its nameplate is built from
+            partyVisuals.RefreshNameplate(mobileParty);
+        }, context: $"create party visual {payload.What.MobilePartyHandle}");
     }
 
-    private void Handle(MessagePayload<PartyVisualDestroyed> payload)
+    private void Handle(MessagePayload<SwitchedPlayer> payload)
     {
-        if (!objectManager.TryGetIdWithLogging(payload.What.MobilePartyVisual, out string visualId))
-            return;
+        GameThread.RunSafe(partyVisuals.ResetNameplates, context: "reset party nameplates");
+    }
 
-        objectManager.Remove(payload.What.MobilePartyVisual);
-
-        network.SendAll(new NetworkDestroyPartyVisual(visualId));
+    private void Handle(MessagePayload<MobilePartyDestroyed> payload)
+    {
+        // The registry publishes this before it removes the party's handle.
+        partyVisuals.OnPartyDestroyed(payload.What.MobileParty);
     }
 
     private void Handle(MessagePayload<NetworkDestroyPartyVisual> payload)
     {
-        var partyVisualId = payload.What.PartyVisualId;
-
-        // Defer the whole removal onto the main thread so it runs in network order relative to the
-        // create handler (which also defers). Resolving and removing the visual here, on the network
-        // thread, would race a create whose registration is still queued: the lookup would miss the
-        // not-yet-registered id, the destroy would be dropped, and the queued create would then leave
-        // a zombie visual on the map.
-        GameLoopRunner.RunOnMainThread(() =>
+        GameThread.RunSafe(() =>
         {
+            if (!objectManager.TryGetObjectWithLogging<MobileParty>(payload.What.MobilePartyHandle, out var mobileParty))
+                return;
+
             using (new AllowedThread())
             {
-                try
-                {
-                    if (!objectManager.TryGetObjectWithLogging(partyVisualId, out MobilePartyVisual partyVisual))
-                        return;
-
-                    // Deregister first so the id is freed even if the native removal below throws.
-                    objectManager.Remove(partyVisual);
-                    MobilePartyVisualManager.Current?.RemovePartyVisualForParty(partyVisual.MapEntity.MobileParty);
-                }
-                catch (Exception ex)
-                {
-                    Logger.Error(ex, "Failed to destroy party visual {VisualId}", partyVisualId);
-                }
+                mobileParty.RemovePartyVisual();
             }
-        });
+        }, context: $"destroy party visual {payload.What.MobilePartyHandle}");
     }
 }

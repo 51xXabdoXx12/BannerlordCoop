@@ -5,7 +5,6 @@ using Common.Messaging;
 using Common.Network;
 using GameInterface.Services.ObjectManager;
 using GameInterface.Services.ObjectManager.Extensions;
-using GameInterface.Services.Registry;
 using LiteNetLib;
 using Serilog;
 using System;
@@ -24,14 +23,14 @@ internal class HeroAuditor : IAuditor
     private readonly IMessageBroker messageBroker;
     private readonly INetwork network;
     private readonly IObjectManager objectManager;
-    private readonly INetworkConfiguration configuration;
+    private readonly INetworkConfig configuration;
     private TaskCompletionSource<string> tcs;
 
     public HeroAuditor(
         IMessageBroker messageBroker,
         INetwork network,
         IObjectManager objectManager,
-        INetworkConfiguration configuration)
+        INetworkConfig configuration)
     {
         this.messageBroker = messageBroker;
         this.network = network;

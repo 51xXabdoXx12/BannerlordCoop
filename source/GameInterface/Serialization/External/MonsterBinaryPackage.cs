@@ -1,6 +1,5 @@
 ﻿using System;
 using TaleWorlds.Core;
-using TaleWorlds.ObjectSystem;
 
 namespace GameInterface.Serialization.External
 {
@@ -23,7 +22,7 @@ namespace GameInterface.Serialization.External
 
         protected override void UnpackInternal()
         {
-            ResolveObject<Monster>(StringId);
+            Object = ResolveObject<Monster>(StringId);
         }
     }
 }

@@ -1,4 +1,7 @@
-﻿using System.Linq;
+﻿using Common;
+using GameInterface.Services.Clans.Extensions;
+using System.Collections.Generic;
+using System.Linq;
 using TaleWorlds.CampaignSystem;
 using TaleWorlds.CampaignSystem.Election;
 using TaleWorlds.Core;
@@ -9,9 +12,9 @@ namespace GameInterface.Services.Kingdoms.Extentions
     public class CoopKingdomElection : KingdomElection
     {
         private float? randomFloat;
-
+        public static readonly HashSet<KingdomDecision> _opponentProposedAllianceDecisions = new();
         public float RandomFloat
-        {   
+        {
             get
             {
                 if (!randomFloat.HasValue)
@@ -19,7 +22,7 @@ namespace GameInterface.Services.Kingdoms.Extentions
                     randomFloat = MBRandom.RandomFloat;
                 }
                 return randomFloat.Value;
-            } 
+            }
         }
 
         public CoopKingdomElection(KingdomDecision decision, float? randomFloat = null) : base(decision)
@@ -29,14 +32,9 @@ namespace GameInterface.Services.Kingdoms.Extentions
 
         public void StartElectionCoop()
         {
-            this.Setup();
-            this.DetermineSupport(this._possibleOutcomes, false);
-            this._decision.DetermineSponsors(this._possibleOutcomes);
-            this.UpdateSupport(this._possibleOutcomes);
+            this.SetupPlayerVoteElection();
             if (this._decision.ShouldBeCancelled())
             {
-                Debug.Print("SELIM_DEBUG - " + this._decision.GetSupportTitle() + " has been cancelled", 0, Debug.DebugColor.White, 17592186044416UL);
-                this.IsCancelled = true;
                 return;
             }
             if (!this.IsPlayerSupporter || this._ignorePlayerSupport)
@@ -53,16 +51,239 @@ namespace GameInterface.Services.Kingdoms.Extentions
             }
         }
 
-        private void ReadyToAiChooseCoop()
+        /// <summary>
+        /// Like native <see cref="KingdomElection.StartElectionWithoutPlayer"/>: the AI picks and applies the outcome
+        /// even when a player clan supports the decision.
+        /// </summary>
+        public void StartElectionWithoutPlayerCoop()
         {
-            this._chosenOutcome = this.GetAiChoiceCoop(this._possibleOutcomes);
-            if (this._decision.OnShowDecision())
+            this._ignorePlayerSupport = true;
+            this.StartElectionCoop();
+        }
+
+        public void SetupPlayerVoteElection()
+        {
+            this.Setup();
+            this.DetermineSupport(this._possibleOutcomes, false);
+            this._decision.DetermineSponsors(this._possibleOutcomes);
+            this.UpdateSupport(this._possibleOutcomes);
+            if (this._decision.ShouldBeCancelled())
+            {
+                this.IsCancelled = true;
+            }
+        }
+
+        public void ApplyClanVote(Clan clan, int outcomeIndex, Supporter.SupportWeights supportWeight, bool isAbstain)
+        {
+            Supporter supporter = new Supporter(clan);
+            supporter.SupportWeight = supportWeight;
+
+            foreach (DecisionOutcome outcome in this._possibleOutcomes)
+            {
+                outcome.ResetSupport(supporter);
+            }
+
+            if (isAbstain || outcomeIndex < 0 || outcomeIndex >= this._possibleOutcomes.Count)
+            {
+                if (this._chooser == clan)
+                {
+                    this._chosenOutcome = null;
+                }
+                return;
+            }
+
+            DecisionOutcome selectedOutcome = this._possibleOutcomes[outcomeIndex];
+            if (this._chooser == clan && this._decision.IsKingsVoteAllowed)
+            {
+                this._chosenOutcome = selectedOutcome;
+            }
+
+            selectedOutcome.AddSupport(supporter);
+        }
+
+        public DecisionOutcome ResolveWithCurrentVotes()
+        {
+            DecisionOutcome chosenOutcome = this.ChooseOutcomeWithCurrentVotes();
+            this.ApplyChosenOutcomeCoop();
+            return chosenOutcome;
+        }
+
+        public DecisionOutcome ChooseOutcomeWithCurrentVotes()
+        {
+            this.DetermineOfficialSupport();
+            if (this._chosenOutcome == null)
+            {
+                this._chosenOutcome = this.GetAiChoiceCoop(this._possibleOutcomes);
+            }
+            return this._chosenOutcome;
+        }
+
+        /// <summary>
+        /// Makes the given outcome the election's choice, as a ruler's pick would.
+        /// </summary>
+        public DecisionOutcome ChooseOutcome(DecisionOutcome outcome)
+        {
+            this.DetermineOfficialSupport();
+            this._chosenOutcome = outcome;
+            return outcome;
+        }
+
+        public void ApplyChosenOutcomeCoop()
+        {
+            // Peace offers already use synchronized decisions; native's prompt reads the local player clan.
+            if (this._decision is MakePeaceKingdomDecision || this._decision.OnShowDecision() || IsPendingPlayerAllianceOffer(this._decision))
             {
                 this.ApplyChosenOutcome();
             }
         }
 
-        private DecisionOutcome GetAiChoiceCoop(MBReadOnlyList<DecisionOutcome> possibleOutcomes)
+        private void ReadyToAiChooseCoop()
+        {
+            this._chosenOutcome = this.GetAiChoiceCoop(this._possibleOutcomes);
+            if (TryRedirectPlayerPeaceOffer(this._decision, this._chosenOutcome) || TryRedirectPlayerAllianceOffer(this._decision, this._chosenOutcome) || TryRedirectPlayerProposeCallToWarAgreementOffer(this._decision, this._chosenOutcome))
+            {
+                return;
+            }
+            if (this._decision is MakePeaceKingdomDecision || this._decision.OnShowDecision())
+            {
+                this.ApplyChosenOutcome();
+            }
+        }
+
+        /// <summary>
+        /// An NPC kingdom deciding that it wants peace is only an offer when the opposing
+        /// kingdom contains a player clan. Mirror that offer into the player's kingdom so
+        /// the existing synchronized kingdom vote decides whether peace is accepted.
+        /// </summary>
+        internal static bool TryRedirectPlayerPeaceOffer(KingdomDecision decision, DecisionOutcome chosenOutcome)
+        {
+            if (decision is not MakePeaceKingdomDecision peaceDecision
+                || peaceDecision._isProposedByOpponent
+                || peaceDecision.FactionToMakePeaceWith is not Kingdom playerKingdom
+                || !playerKingdom.IsPlayerKingdom())
+            {
+                return false;
+            }
+
+            // Consume the original NPC decision on every instance. Only the authoritative
+            // server authors the target-side offer that is then replicated to clients.
+            if (chosenOutcome is not MakePeaceKingdomDecision.MakePeaceDecisionOutcome { ShouldPeaceBeDeclared: true }
+                || !ModInformation.IsServer)
+            {
+                return true;
+            }
+
+            Kingdom proposingKingdom = peaceDecision.Kingdom;
+            if (HasPendingPlayerPeaceOffer(playerKingdom, proposingKingdom) || playerKingdom.RulingClan == null)
+            {
+                return true;
+            }
+
+            var playerDecision = new MakePeaceKingdomDecision(
+                playerKingdom.RulingClan,
+                proposingKingdom,
+                -peaceDecision.DailyTributeToBePaid,
+                peaceDecision.DailyTributeDurationInDays,
+                applyResults: true,
+                isProposedByOpponent: true);
+
+            playerKingdom.AddDecision(playerDecision, ignoreInfluenceCost: true);
+            return true;
+        }
+
+        // One open offer per proposing kingdom, so a repeated NPC peace vote doesn't stack offers on the player kingdom.
+        internal static bool HasPendingPlayerPeaceOffer(Kingdom playerKingdom, Kingdom proposingKingdom)
+        {
+            return playerKingdom.UnresolvedDecisions
+                .OfType<MakePeaceKingdomDecision>()
+                .Any(existing => existing._isProposedByOpponent
+                                 && existing.FactionToMakePeaceWith == proposingKingdom);
+        }
+
+        internal static bool IsPendingPlayerPeaceOffer(KingdomDecision decision)
+        {
+            return decision is MakePeaceKingdomDecision { _isProposedByOpponent: true }
+                   && decision.Kingdom?.Clans.Any(clan => clan.IsPlayerClan()) == true;
+        }
+
+        internal static bool IsPendingPlayerAllianceOffer(KingdomDecision decision)
+        {
+            return decision is StartAllianceDecision 
+                    && _opponentProposedAllianceDecisions.Contains(decision) 
+                    && decision.Kingdom?.Clans.Any(clan => clan.IsPlayerClan()) == true;
+        }
+
+        internal static bool TryRedirectPlayerAllianceOffer(KingdomDecision decision, DecisionOutcome chosenOutcome)
+        {
+            if (decision is not StartAllianceDecision allianceDecision
+                || _opponentProposedAllianceDecisions.Contains(allianceDecision)
+                || allianceDecision.KingdomToStartAllianceWith is not Kingdom playerKingdom
+                || !playerKingdom.IsPlayerKingdom())
+            {
+                return false;
+            }
+            // Consume the original NPC decision on every instance. Only the authoritative
+            // server authors the target-side offer that is then replicated to clients.
+            if (chosenOutcome is not StartAllianceDecision.StartAllianceDecisionOutcome { ShouldAllianceBeStarted: true }
+                || ModInformation.IsClient)
+            {
+                return true;
+            }
+            Kingdom proposingKingdom = allianceDecision.Kingdom;
+            bool offerAlreadyPending = playerKingdom.UnresolvedDecisions
+                .OfType<StartAllianceDecision>()
+                .Any(existing => existing.KingdomToStartAllianceWith == proposingKingdom
+                && _opponentProposedAllianceDecisions.Contains(existing));
+
+            if (offerAlreadyPending || playerKingdom.RulingClan == null)
+            {
+                return true;
+            }
+
+            var playerDecision = new StartAllianceDecision(playerKingdom.RulingClan, proposingKingdom);
+            _opponentProposedAllianceDecisions.Add(playerDecision);
+            playerKingdom.AddDecision(playerDecision, ignoreInfluenceCost: true);
+
+            return true;
+        }
+
+        internal static bool IsPlayerTargetedCallToWarProposal(KingdomDecision decision)
+        {
+            return decision is ProposeCallToWarAgreementDecision { CalledKingdom: Kingdom calledKingdom }
+                   && calledKingdom.IsPlayerKingdom();
+        }
+
+        internal static bool TryRedirectPlayerProposeCallToWarAgreementOffer(KingdomDecision decision, DecisionOutcome chosenOutcome)
+        {
+            if (decision is not ProposeCallToWarAgreementDecision callToWarDecision
+                || callToWarDecision.CalledKingdom is not Kingdom playerKingdom
+                || !playerKingdom.IsPlayerKingdom())
+            {
+                return false;
+            }
+            // Consume the original NPC decision on every instance. Only the authoritative
+            // server authors the target-side offer that is then replicated to clients.
+            if (chosenOutcome is not ProposeCallToWarAgreementDecision.ProposeCallToWarAgreementDecisionOutcome { ShouldCallToWar : true}
+                || ModInformation.IsClient)
+            {
+                return true;
+            }
+            Kingdom proposingKingdom = callToWarDecision.Kingdom;
+            bool offerAlreadyPending = playerKingdom.UnresolvedDecisions
+                .OfType<AcceptCallToWarAgreementDecision>()
+                .Any(existing => existing.CallingKingdom == proposingKingdom && existing.KingdomToCallToWarAgainst == callToWarDecision.KingdomToCallToWarAgainst);
+
+            if (offerAlreadyPending || playerKingdom.RulingClan == null)
+            {
+                return true;
+            }
+
+            var playerDecision = new AcceptCallToWarAgreementDecision(playerKingdom.RulingClan, proposingKingdom, callToWarDecision.KingdomToCallToWarAgainst);
+            playerKingdom.AddDecision(playerDecision, ignoreInfluenceCost: true);
+
+            return true;
+        }
+        public DecisionOutcome GetAiChoiceCoop(MBReadOnlyList<DecisionOutcome> possibleOutcomes)
         {
             this.DetermineOfficialSupport();
             DecisionOutcome decisionOutcome = possibleOutcomes.MaxBy((DecisionOutcome t) => t.TotalSupportPoints);

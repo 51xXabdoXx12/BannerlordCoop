@@ -1,36 +1,33 @@
 ﻿using Common;
 using Common.Messaging;
-using Common.Util;
 using GameInterface.Policies;
+using GameInterface.Services.Clans;
 using GameInterface.Services.MobileParties.Messages;
 using HarmonyLib;
 using System.Collections.Generic;
 using System.Reflection;
 using System.Reflection.Emit;
-using System.Threading.Tasks;
 using TaleWorlds.CampaignSystem.Party;
 using TaleWorlds.CampaignSystem.ViewModelCollection.ClanManagement;
 
 namespace GameInterface.Services.MobileParties.Patches;
 
-
 /// <summary>
-/// Used to allow a party to modify wages
+/// Used to allow modifying a party's wages
 /// </summary>
 [HarmonyPatch(typeof(ClanFinanceExpenseItemVM))]
 internal class WageChangesSettlementPatch
 {
-    private static MethodInfo MobileParty_SetWagePaymentLimit = typeof(MobileParty).GetMethod(nameof(MobileParty.SetWagePaymentLimit));
+    private static readonly MethodInfo MobileParty_SetWagePaymentLimit = typeof(MobileParty).GetMethod(nameof(MobileParty.SetWagePaymentLimit));
 
-    private static MethodInfo MobileParty_SetWagePaymentLimitOverride =
+    private static readonly MethodInfo MobileParty_SetWagePaymentLimitOverride =
         typeof(WageChangesSettlementPatch).GetMethod(nameof(SetWagePaymentLimitOverride), BindingFlags.NonPublic | BindingFlags.Static);
 
-    // TODO: Needs more testing to verify it works
     static IEnumerable<MethodBase> TargetMethods()
     {
         // if possible use nameof() or SymbolExtensions.GetMethodInfo() here
-        yield return AccessTools.Method(typeof(ClanFinanceExpenseItemVM), "OnUnlimitedWageToggled");
-        yield return AccessTools.Method(typeof(ClanFinanceExpenseItemVM), "OnCurrentWageLimitUpdated");
+        yield return AccessTools.Method(typeof(ClanFinanceExpenseItemVM), nameof(ClanFinanceExpenseItemVM.OnUnlimitedWageToggled));
+        yield return AccessTools.Method(typeof(ClanFinanceExpenseItemVM), nameof(ClanFinanceExpenseItemVM.OnCurrentWageLimitUpdated));
 
     }
 
@@ -41,6 +38,11 @@ internal class WageChangesSettlementPatch
         {
             if (instruction.opcode == OpCodes.Callvirt && instruction.operand as MethodInfo == MobileParty_SetWagePaymentLimit)
             {
+                yield return new CodeInstruction(OpCodes.Ldarg_0)
+                {
+                    labels = instruction.labels,
+                    blocks = instruction.blocks,
+                };
                 yield return new CodeInstruction(OpCodes.Call, MobileParty_SetWagePaymentLimitOverride);
                 continue;
             }
@@ -48,22 +50,19 @@ internal class WageChangesSettlementPatch
         }
     }
 
-
-    private static void SetWagePaymentLimitOverride(MobileParty instance, int newValue)
+    private static void SetWagePaymentLimitOverride(MobileParty instance, int newValue, ClanFinanceExpenseItemVM viewModel)
     {
+        // Constructor property setters initialize the display; opening a screen must not change wages.
+        if (viewModel.WageLimitHint == null) return;
+        if (ModInformation.IsClient && !CoopClanPermissions.CanManageParty(instance)) return;
+
         if (ModInformation.IsServer || CallOriginalPolicy.IsOriginalAllowed())
         {
             instance.SetWagePaymentLimit(newValue);
             return;
         }
 
-        // Publish -> ClientHandler -> ServerHandler -> OtherClientHandle
-
-        // This event doesn't exist and should be a IResponse from the server, there will also need to be a network message
-
-        var message = new ChangedWagePaymentLimit(instance, newValue);
+        var message = new WagePaymentLimitSet(instance, newValue);
         MessageBroker.Instance.Publish(instance, message);
-
     }
-
 }

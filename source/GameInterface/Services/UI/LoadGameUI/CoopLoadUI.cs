@@ -1,21 +1,23 @@
 ﻿using Common.Messaging;
+using Common.Network.Session;
+using GameInterface.Localization;
+using GameInterface.Services.UI;
 using GameInterface.Services.UI.Messages;
 using SandBox.View;
 using SandBox.ViewModelCollection.SaveLoad;
 using System;
+using System.Collections.Generic;
 using System.Linq;
+using TaleWorlds.CampaignSystem.Extensions;
 using TaleWorlds.Core;
 using TaleWorlds.Engine;
 using TaleWorlds.Engine.GauntletUI;
-using TaleWorlds.Engine.Screens;
 using TaleWorlds.InputSystem;
 using TaleWorlds.Library;
-using TaleWorlds.LinQuick;
 using TaleWorlds.Localization;
 using TaleWorlds.MountAndBlade;
 using TaleWorlds.MountAndBlade.View;
 using TaleWorlds.SaveSystem;
-using TaleWorlds.SaveSystem.Load;
 using TaleWorlds.ScreenSystem;
 using TaleWorlds.TwoDimension;
 
@@ -44,6 +46,63 @@ namespace Coop.UI.LoadGameUI
 
 		public new void ExecuteSaveLoad()
 		{
+            if (IsCorrupted || IsDisabled)
+                return;
+
+            string publicText = new TextObject("{=str_coop_host_visibility_public}Public").ToString();
+            string publicHint = new TextObject("{=str_coop_host_visibility_public_hint}Listed in Server Discovery for everyone.").ToString();
+            string friendsText = new TextObject("{=str_coop_host_visibility_friends}Friends Only").ToString();
+            string friendsHint = new TextObject("{=str_coop_host_visibility_friends_hint}Listed in Server Discovery for your Steam friends only.").ToString();
+            string noneText = new TextObject("{=str_coop_host_visibility_none}None").ToString();
+            string noneHint = new TextObject("{=str_coop_host_visibility_none_hint}" +
+                "Hidden from Server Discovery; Steam joins, direct connections, and owner loopback still work.").ToString();
+            var visibilityOptions = new List<InquiryElement>
+            {
+                new InquiryElement(ServerVisibility.Public, publicText, null, true, publicHint),
+                new InquiryElement(ServerVisibility.FriendsOnly, friendsText, null, true, friendsHint),
+                new InquiryElement(ServerVisibility.None, noneText, null, true, noneHint),
+            };
+
+            string title = new TextObject("{=str_coop_host_visibility_title}Server visibility").ToString();
+            string body = new TextObject("{=str_coop_host_visibility_body}Choose who can discover this server.").ToString();
+            string continueText = SharedTexts.Continue.ToString();
+            string cancelText = SharedTexts.Cancel.ToString();
+            MBInformationManager.ShowMultiSelectionInquiry(new MultiSelectionInquiryData(
+                title,
+                body,
+                visibilityOptions,
+                isExitShown: true,
+                minSelectableOptionCount: 1,
+                maxSelectableOptionCount: 1,
+                continueText,
+                cancelText,
+                selected => ShowPasswordInquiry((ServerVisibility)selected.Single().Identifier),
+                _ => { }),
+                pauseGameActiveState: true);
+        }
+
+        private void ShowPasswordInquiry(ServerVisibility visibility)
+        {
+            string title = CoopMenuTexts.ServerPasswordTitle.ToString();
+            string body = new TextObject("{=str_coop_host_password_body}" +
+                "Set an optional password for this server. Leave it blank to allow anyone to join.").ToString();
+            string hostText = new TextObject("{=str_coop_host_host}Host").ToString();
+            string cancelText = SharedTexts.Cancel.ToString();
+            InformationManager.ShowTextInquiry(new TextInquiryData(
+                title,
+                body,
+                true,
+                true,
+                hostText,
+                cancelText,
+                password => StartHosting(password, visibility),
+                () => { },
+                shouldInputBeObfuscated: true,
+                textCondition: PasswordInputValidator.ValidatePasswordInput));
+        }
+
+        private void StartHosting(string password, ServerVisibility visibility)
+        {
             if (Game.Current != null)
             {
                 ScreenManager.PopScreen();
@@ -51,55 +110,93 @@ namespace Coop.UI.LoadGameUI
                 GameStateManager.Current = Module.CurrentModule.GlobalGameStateManager;
             }
 
-            MessageBroker.Instance.Publish(this, new HostSaveGame(Save.Name));
+            // The handler decides spawn-managed (Steam) vs in-process hosting.
+            MessageBroker.Instance.Publish(this,
+                new AttemptHost(Save.Name, password ?? string.Empty, visibility));
         }
 	}
 
 	class CoopLoadUI : SaveLoadVM
 	{
-		private new SelectedGameVM CurrentSelectedSave;
         public CoopLoadUI() : base(false, false)
         {
-            Initialize();
-
-            foreach (var group in SaveGroups)
-            {
-                var saves = group.SavedGamesList;
-                for (int i = 0; i < saves.Count; i++)
-                {
-                    saves[i] = new SelectedGameVM(saves[i].Save, IsSaving, OnDeleteSavedGame, OnSaveSelection, OnCancelLoadSave, ExecuteDone);
-                }
-            }
-            OnSaveSelection(GetSavedGames().FirstOrDefault());
+            InitializeSandboxSaves();
+            OnSaveSelection(GetSavedGames()?.FirstOrDefault());
             RefreshValues();
+        }
+
+        // Replaces SaveLoadVM.InitializeAsync (async as of v1.4.7): synchronous so the
+        // list exists before the screen shows, restricted to sandbox campaigns, and
+        // builds SelectedGameVM entries directly instead of re-wrapping the base list.
+        private void InitializeSandboxSaves()
+        {
+            var categorizedGroupName = new TextObject("{=nVGqjtaa}Campaign {ID}", null);
+            var uncategorizedGroupName = new TextObject("{=uncategorized_save}Uncategorized", null);
+
+            var saves = MBSaveLoad.GetSaveFiles(save => !save.IsCorrupted && IsSandboxSave(save));
+
+            int campaignNumber = 0;
+            foreach (var group in saves
+                .GroupBy(save => save.MetaData.GetUniqueGameId())
+                .OrderByDescending(g => g.Max(save => save.MetaData.GetCreationTime())))
+            {
+                var groupVM = new SavedGameGroupVM();
+                if (string.IsNullOrWhiteSpace(group.Key))
+                {
+                    groupVM.IdentifierID = uncategorizedGroupName.ToString();
+                }
+                else
+                {
+                    campaignNumber++;
+                    categorizedGroupName.SetTextVariable("ID", campaignNumber);
+                    groupVM.IdentifierID = categorizedGroupName.ToString();
+                }
+
+                foreach (var save in group.OrderByDescending(s => s.MetaData.GetCreationTime()))
+                {
+                    groupVM.SavedGamesList.Add(new SelectedGameVM(save, IsSaving, OnDeleteSavedGame, OnSaveSelection, OnCancelLoadSave, ExecuteDone));
+                }
+
+                SaveGroups.Add(groupVM);
+            }
+
+            CanCreateNewSave = !MBSaveLoad.IsMaxNumberOfSavesReached();
+            IsSearchAvailable = true;
+        }
+
+        // Sandbox sessions start with the StoryMode module deactivated
+        // (StoryModeViewSubModule.OnBeforeGameStart), so a save listing StoryMode
+        // among its modules is a story campaign.
+        private static bool IsSandboxSave(SaveGameFileInfo save)
+        {
+            return !save.MetaData.GetModules()
+                .Any(module => string.Equals(module, "StoryMode", StringComparison.OrdinalIgnoreCase));
         }
 
         private new void OnSaveSelection(SavedGameVM saveGame)
         {
-            var save = (SelectedGameVM)saveGame;
-            if (save != CurrentSelectedSave)
+            if (saveGame != CurrentSelectedSave)
             {
                 if (CurrentSelectedSave != null)
                 {
                     CurrentSelectedSave.IsSelected = false;
                 }
-                CurrentSelectedSave = save;
+                // The movie's details panel (hero tableau via MainHeroVisualCode, banner,
+                // stats) binds the base CurrentSelectedSave [DataSourceProperty]; it must
+                // be set through the property so the binding refreshes.
+                CurrentSelectedSave = saveGame;
                 if (CurrentSelectedSave != null)
                 {
                     CurrentSelectedSave.IsSelected = true;
                 }
-                IsActionEnabled = CurrentSelectedSave != null;
+                IsAnyItemSelected = CurrentSelectedSave != null;
+                IsActionEnabled = IsAnyItemSelected && !CurrentSelectedSave.IsCorrupted && !CurrentSelectedSave.IsDisabled;
             }
         }
 
         public new void ExecuteLoadSave()
         {
-            var currentSelectedSave = CurrentSelectedSave;
-            if (currentSelectedSave == null)
-            {
-                return;
-            }
-            currentSelectedSave.ExecuteSaveLoad();
+            (CurrentSelectedSave as SelectedGameVM)?.ExecuteSaveLoad();
         }
 
         private new void ExecuteDone()
@@ -123,7 +220,7 @@ namespace Coop.UI.LoadGameUI
             }, null, ""), false);
         }
 
-        private MBBindingList<SavedGameVM> GetSavedGames() => SaveGroups.FirstOrDefault().SavedGamesList;
+        private MBBindingList<SavedGameVM> GetSavedGames() => SaveGroups.FirstOrDefault()?.SavedGamesList;
 	}
 
 	public class CoopLoadScreen : SaveLoadScreen
@@ -205,5 +302,4 @@ namespace Coop.UI.LoadGameUI
             Utilities.SetForceVsync(false);
         }
     }
-
 }

@@ -1,39 +1,19 @@
-﻿using GameInterface.Serialization.External;
-using GameInterface.Serialization;
-using Xunit;
-using TaleWorlds.CampaignSystem.CharacterDevelopment;
-using Autofac;
+﻿using Autofac;
 using Common.Serialization;
+using GameInterface.Serialization;
+using GameInterface.Serialization.External;
 using GameInterface.Tests.Bootstrap.Modules;
-using GameInterface.Tests.Bootstrap;
+using TaleWorlds.CampaignSystem.CharacterDevelopment;
+using Xunit;
 
 namespace GameInterface.Tests.Serialization.SerializerTests
 {
     public class PerkObjectSerializationTest
     {
-        IContainer container;
+        ILifetimeScope container;
         public PerkObjectSerializationTest()
         {
-            ContainerBuilder builder = new ContainerBuilder();
-
-            builder.RegisterModule<SerializationTestModule>();
-
-            container = builder.Build();
-        }
-
-        [Fact]
-        public void PerkObject_Serialize()
-        {
-            PerkObject testPerkObject = new PerkObject("test");
-
-            var factory = container.Resolve<IBinaryPackageFactory>();
-            PerkObjectBinaryPackage package = new PerkObjectBinaryPackage(testPerkObject, factory);
-
-            package.Pack();
-
-            byte[] bytes = BinaryFormatterSerializer.Serialize(package);
-
-            Assert.NotEmpty(bytes);
+            container = SerializationTestContainer.BeginScope();
         }
 
         [Fact]
@@ -46,11 +26,11 @@ namespace GameInterface.Tests.Serialization.SerializerTests
 
             package.Pack();
 
-            byte[] bytes = BinaryFormatterSerializer.Serialize(package);
+            byte[] bytes = BinaryPackageSerializer.Serialize(package);
 
             Assert.NotEmpty(bytes);
 
-            object obj = BinaryFormatterSerializer.Deserialize(bytes);
+            object obj = BinaryPackageSerializer.Deserialize(bytes);
 
             Assert.IsType<PerkObjectBinaryPackage>(obj);
 

@@ -1,106 +1,271 @@
-﻿using System.Collections.Generic;
+﻿using Common.Commands;
+using Common;
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
+using GameInterface.Utils.Commands;
 using TaleWorlds.CampaignSystem.Party;
-using TaleWorlds.CampaignSystem;
 using TaleWorlds.CampaignSystem.Roster;
 using TaleWorlds.CampaignSystem.Settlements;
-using TaleWorlds.ObjectSystem;
 using TaleWorlds.Core;
-using System.Linq;
-
+using TaleWorlds.ObjectSystem;
 using static TaleWorlds.Library.CommandLineFunctionality;
-using System.Security.Cryptography;
-using System;
-using System.Text;
-using System.IO;
-using Common;
 
 namespace GameInterface.Services.ItemRosters.Commands
 {
     internal class ItemRosterDebugCommands
     {
-        [CommandLineArgumentFunction("add_random_item", "coop.debug.itemrosters")]
-        public static string AddRandomItem(List<string> args)
+        private static CoopCommandResult Succeeded(string output) =>
+            new CoopCommandResult(true, output);
+
+        private static CoopCommandResult Failed(string output) =>
+            new CoopCommandResult(false, output, "command_failed");
+
+        // Adds one random item to a settlement's roster.
+        public sealed class ItemRostersAddRandomItemCoopCommand : ICoopCommand
         {
-            if (args.Count < 1)
+            private readonly ICommandObjectResolver resolver;
+
+            public ItemRostersAddRandomItemCoopCommand(ICommandObjectResolver resolver)
             {
-                return "Usage: coop.debug.itemrosters.add_random_item <party base id> (i.e. town_V1)";
+                this.resolver = resolver;
             }
 
-            var settlementId = args[0];
-            var settlement = MBObjectManager.Instance.GetObject<Settlement>(settlementId);
+            public string Prefix => "coop.debug.item_rosters";
 
-            if (settlement == null) return $"Unable to find settlement with id: {settlementId}";
+            public string Name => "add_random_item";
 
-            Random random = new();
+            public string Description => "Runs the add random item debug operation.";
 
-            var itemEnumerable = MBObjectManager.Instance.GetObjectTypeList<ItemObject>();
+            public CoopCommandSide Side => CoopCommandSide.Both;
 
-            var randomItem = itemEnumerable.Skip(random.Next(itemEnumerable.Count)).First();
+            public IExpectedArgs[] ExpectedArgs { get; } = new IExpectedArgs[]
+            {
+                new ExpectedArgs("settlement_id", "Settlement name or id; quote names with spaces.", isRequired: true),
+            };
 
-            settlement.ItemRoster.AddToCounts(new EquipmentElement(randomItem), 1);
+            public CoopCommandResult ProcessCommand(ICoopCommandArgs args)
+            {
+                if (!resolver.TryResolveSettlement(args[0], out var settlement, out var error)) return Failed(error);
 
-            return $"Added {randomItem.Name} to {settlement.Name}'s ItemRoster";
+                Random random = new();
+
+                var itemEnumerable = MBObjectManager.Instance.GetObjectTypeList<ItemObject>();
+
+                var randomItem = itemEnumerable.Skip(random.Next(itemEnumerable.Count)).First();
+
+                settlement.ItemRoster.AddToCounts(new EquipmentElement(randomItem), 1);
+
+                return Succeeded($"Added {randomItem.Name} to {settlement.Name}'s ItemRoster");
+            }
         }
 
-        [CommandLineArgumentFunction("info", "coop.debug.itemrosters")]
-        public static string Info(List<string> args)
+        // Adds the same random item to a settlement's roster many times in one tick.
+        public sealed class ItemRostersAddItemBurstCoopCommand : ICoopCommand
         {
-            if (args.Count < 1)
+            private readonly ICommandObjectResolver resolver;
+
+            public ItemRostersAddItemBurstCoopCommand(ICommandObjectResolver resolver)
             {
-                return "Usage: coop.debug.itemrosters.info <party base id> (i.e. town_V1)";
+                this.resolver = resolver;
             }
 
-            var roster = FindItemRoster(args[0], out string owner);
-            
-            if (roster == null)
-            {
-                return string.Format("ID: '{0}' not found", args[0]);
-            }
+            public string Prefix => "coop.debug.item_rosters";
 
-            return string.Format("ItemRoster info for '{0}':\n  Items: {1}\n  Count: {2}\n  SHA1: {3:X}\n",
-                owner, roster.Count, roster.Sum((i) => { return i.Amount; }), ItemRosterHash(roster));
+            public string Name => "add_item_burst";
+
+            public string Description => "Runs the add item burst debug operation.";
+
+            public CoopCommandSide Side => CoopCommandSide.Server;
+
+            public IExpectedArgs[] ExpectedArgs { get; } = new IExpectedArgs[]
+            {
+                new ExpectedArgs("settlement_id", "Settlement name or id; quote names with spaces.", isRequired: true),
+                new ExpectedArgs("count", "The positive number of items to add.", isRequired: true),
+            };
+
+            public CoopCommandResult ProcessCommand(ICoopCommandArgs args)
+            {
+                if (ModInformation.IsClient)
+                {
+                    return Failed("Run this on the server; it is authoritative and replicates to clients.");
+                }
+
+                if (!resolver.TryResolveSettlement(args[0], out var settlement, out var error)) return Failed(error);
+
+                if (!int.TryParse(args[1], out var count) || count < 1)
+                {
+                    return Failed($"Invalid count: '{args[1]}'. Provide a positive integer.");
+                }
+
+                var itemEnumerable = MBObjectManager.Instance.GetObjectTypeList<ItemObject>();
+
+                if (itemEnumerable.Count == 0) return Failed("No items are loaded.");
+
+                Random random = new();
+
+                var randomItem = itemEnumerable.Skip(random.Next(itemEnumerable.Count)).First();
+
+                // Add the same item count times in one tick so the coalescer collapses them into a single
+                // update carrying the final count.
+                for (int i = 0; i < count; i++)
+                {
+                    settlement.ItemRoster.AddToCounts(new EquipmentElement(randomItem), 1);
+                }
+
+                return Succeeded($"Added {count}x {randomItem.Name} to {settlement.Name}'s ItemRoster in one tick");
+            }
         }
 
-        [CommandLineArgumentFunction("export", "coop.debug.itemrosters")]
-        public static string Export(List<string> args)
+        // Adds one each of count different items to a settlement's or party's roster, so it gains count new stacks.
+        public sealed class ItemRostersAddDistinctItemsCoopCommand : ICoopCommand
         {
-            if (args.Count < 1)
+            private readonly ICommandObjectResolver resolver;
+
+            public ItemRostersAddDistinctItemsCoopCommand(ICommandObjectResolver resolver)
             {
-                return "Usage: coop.debug.itemrosters.export <party base id> (i.e. town_V1)";
+                this.resolver = resolver;
             }
 
-            var roster = FindItemRoster(args[0], out string owner);
+            public string Prefix => "coop.debug.item_rosters";
 
-            if (roster == null)
+            public string Name => "add_distinct_items";
+
+            public string Description => "Adds one each of count different items to a party's or settlement's roster.";
+
+            public CoopCommandSide Side => CoopCommandSide.Server;
+
+            public IExpectedArgs[] ExpectedArgs { get; } = new IExpectedArgs[]
             {
-                return string.Format("ID: '{0}' not found", args[0]);
+                new ExpectedArgs("party_or_settlement_id", "Party or settlement name or id; quote names with spaces.", isRequired: true),
+                new ExpectedArgs("count", "The positive number of different items to add.", isRequired: true),
+            };
+
+            public CoopCommandResult ProcessCommand(ICoopCommandArgs args)
+            {
+                if (ModInformation.IsClient)
+                {
+                    return Failed("Run this on the server; it is authoritative and replicates to clients.");
+                }
+
+                if (!TryFindItemRoster(resolver, args[0], out var roster, out var owner, out var error)) return Failed(error);
+
+                if (!int.TryParse(args[1], out var count) || count < 1)
+                {
+                    return Failed($"Invalid count: '{args[1]}'. Provide a positive integer.");
+                }
+
+                // Skip items already held so each add makes a new stack, and items a barter hides: ItemBarterBehavior
+                // only offers stacks worth over 100, and NotMerchandise and banner items are vanilla's untradeable ones.
+                var items = MBObjectManager.Instance.GetObjectTypeList<ItemObject>()
+                    .Where(item => item.IsReady && !item.NotMerchandise && !item.IsBannerItem && item.Value > 100)
+                    .Where(item => roster.FindIndexOfItem(item) < 0)
+                    .OrderBy(item => item.StringId, StringComparer.Ordinal)
+                    .Take(count)
+                    .ToList();
+
+                if (items.Count < count)
+                {
+                    return Failed($"Only {items.Count} usable items are missing from {owner}'s ItemRoster; {count} were requested.");
+                }
+
+                foreach (var item in items)
+                {
+                    roster.AddToCounts(new EquipmentElement(item), 1);
+                }
+
+                return Succeeded($"Added {items.Count} distinct items to {owner}'s ItemRoster; it now has {roster.Count} stacks");
             }
-
-            var name = "!" + (ModInformation.IsServer ? "server-itemroster-export-" : "client-itemroster-export-") + $"{owner}.txt";
-            File.WriteAllText(name, ItemRosterContent(roster));
-
-            return $"Exported '{owner}' into '{name}'.\n Check bannerlord bin directory.";
         }
 
-        private static ItemRoster FindItemRoster(string id, out string name)
+        // Reports the item count, hash and food of a settlement's or party's roster.
+        public sealed class ItemRostersInfoCoopCommand : ICoopCommand
         {
-            if (MBObjectManager.Instance.ContainsObject<Settlement>(id))
+            private readonly ICommandObjectResolver resolver;
+
+            public ItemRostersInfoCoopCommand(ICommandObjectResolver resolver)
             {
-                var obj = MBObjectManager.Instance.GetObject<Settlement>(id);
-                
-                name = obj.Town.Name.ToString();
-                return obj.ItemRoster;
+                this.resolver = resolver;
             }
 
-            MobileParty party = Campaign.Current.CampaignObjectManager.Find<MobileParty>(id);
-            if (party != null)
+            public string Prefix => "coop.debug.item_rosters";
+
+            public string Name => "info";
+
+            public string Description => "Reports info.";
+
+            public CoopCommandSide Side => CoopCommandSide.Both;
+
+            public IExpectedArgs[] ExpectedArgs { get; } = new IExpectedArgs[]
             {
-                name = party.Owner.Name.ToString();
-                return party.ItemRoster;
+                new ExpectedArgs("party_or_settlement_id", "Party or settlement name or id; quote names with spaces.", isRequired: true),
+            };
+
+            public CoopCommandResult ProcessCommand(ICoopCommandArgs args)
+            {
+                if (!TryFindItemRoster(resolver, args[0], out var roster, out var owner, out var error)) return Failed(error);
+
+                return Succeeded(string.Format("ItemRoster info for '{0}':\n  Items: {1}\n  Count: {2}\n  SHA1: {3:X}\n  Food: {4}\n",
+                    owner, roster.Count, roster.Sum((i) => { return i.Amount; }), ItemRosterHash(roster),
+                    roster.TotalFood));
+            }
+        }
+
+        // Writes a settlement's or party's roster contents to a text file.
+        public sealed class ItemRostersExportCoopCommand : ICoopCommand
+        {
+            private readonly ICommandObjectResolver resolver;
+
+            public ItemRostersExportCoopCommand(ICommandObjectResolver resolver)
+            {
+                this.resolver = resolver;
             }
 
+            public string Prefix => "coop.debug.item_rosters";
+
+            public string Name => "export";
+
+            public string Description => "Runs the export debug operation.";
+
+            public CoopCommandSide Side => CoopCommandSide.Both;
+
+            public IExpectedArgs[] ExpectedArgs { get; } = new IExpectedArgs[]
+            {
+                new ExpectedArgs("party_or_settlement_id", "Party or settlement name or id; quote names with spaces.", isRequired: true),
+            };
+
+            public CoopCommandResult ProcessCommand(ICoopCommandArgs args)
+            {
+                if (!TryFindItemRoster(resolver, args[0], out var roster, out var owner, out var error)) return Failed(error);
+
+                var name = "!" + (ModInformation.IsServer ? "server-itemroster-export-" : "client-itemroster-export-") + $"{SanitizeFileName(owner)}.txt";
+                File.WriteAllText(name, ItemRosterContent(roster));
+
+                return Succeeded($"Exported '{owner}' into '{name}'.\n Check bannerlord bin directory.");
+            }
+        }
+
+        // Resolves a settlement or mobile party by name or id and returns its roster and display name.
+        private static bool TryFindItemRoster(ICommandObjectResolver resolver, string query, out ItemRoster roster, out string name, out string error)
+        {
+            roster = null;
             name = null;
-            return null;
+
+            if (!resolver.TryResolvePartyBase(query, out var party, out error)) return false;
+
+            roster = party.ItemRoster;
+            name = party.Name.ToString();
+            return true;
+        }
+
+        // Replaces characters that are invalid in file names, since owner names come from user-facing text.
+        private static string SanitizeFileName(string name)
+        {
+            var invalid = Path.GetInvalidFileNameChars();
+            return new string(name.Select(c => invalid.Contains(c) ? '_' : c).ToArray());
         }
 
         private static string ItemRosterContent(ItemRoster roster)

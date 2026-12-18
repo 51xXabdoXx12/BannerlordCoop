@@ -8,7 +8,6 @@ using GameInterface.Services.ObjectManager;
 using Serilog;
 using TaleWorlds.CampaignSystem;
 using TaleWorlds.CampaignSystem.Actions;
-using TaleWorlds.ObjectSystem;
 
 namespace GameInterface.Services.Clans.Handlers;
 
@@ -70,7 +69,7 @@ internal class ClanLifetimeHandler : IHandler
             return;
         }
 
-        GameLoopRunner.RunOnMainThread(() =>
+        GameThread.Run(() =>
         {
             using (new AllowedThread())
             {

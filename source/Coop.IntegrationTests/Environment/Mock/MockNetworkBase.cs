@@ -22,7 +22,7 @@ public abstract class MockNetworkBase : INetwork
         NetPeer = NetPeerExtensions.CreatePeer(InstanceCount);
     }
 
-    public INetworkConfiguration Configuration => throw new NotImplementedException();
+    public INetworkConfig Config => throw new NotImplementedException();
 
     public int Priority => throw new NotImplementedException();
 
@@ -77,6 +77,10 @@ public abstract class MockNetworkBase : INetwork
         NetworkSentMessages.Add(message);
 
         networkOrchestrator.SendAllBut(NetPeer, excludedPeer, message);
+    }
+
+    public void FlushPendingMessages()
+    {
     }
 
     public void Start()

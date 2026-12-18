@@ -3,19 +3,17 @@ using ProtoBuf;
 
 namespace GameInterface.Services.PartyVisuals.Messages
 {
+    /// <summary>Creates a map visual for the party identified by its handle.</summary>
     [ProtoContract(SkipConstructor = true)]
-    internal record NetworkCreatePartyVisual : ICommand
+    public record NetworkCreatePartyVisual : ICommand
     {
-        [ProtoMember(1)]
-        public string PartyVisualId { get; }
+        // Tags 1 and 2 belonged to the retired visual id and handle.
+        [ProtoMember(3)]
+        public uint MobilePartyHandle { get; }
 
-        [ProtoMember(2)]
-        public string PartyBaseId { get; }
-
-        public NetworkCreatePartyVisual(string partyVisualId, string partyBaseId)
+        public NetworkCreatePartyVisual(uint mobilePartyHandle)
         {
-            PartyVisualId = partyVisualId;
-            PartyBaseId = partyBaseId;
+            MobilePartyHandle = mobilePartyHandle;
         }
     }
 }

@@ -1,9 +1,10 @@
-using Common.Messaging;
+﻿using Common.Messaging;
 using Common.Network.Messages;
 using Coop.Core.Server.Connections.Messages;
+using Coop.Core.Server.Connections.States;
 using LiteNetLib;
+using GameInterface.Services.Players;
 using System;
-using System.Collections;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
@@ -15,19 +16,31 @@ namespace Coop.Core.Server.Connections;
 /// through a save transfer. Exposes the live connection states for consumers that need to
 /// reason about who is loading.
 /// </summary>
-public interface IConnectionCollection : IEnumerable<IConnectionState>, IDisposable
+public interface IConnectionCollection : IDisposable
 {
     IEnumerable<IConnectionLogic> LoadingPeers { get; }
+    bool HasCompletedCampaignSynchronization(NetPeer peer);
+
+    /// <summary>Captures connection membership for reuse across checks. Each connection's state remains live.</summary>
+    ICollection<IConnectionLogic> GetSnapshot();
 }
 
 /// <inheritdoc cref="IConnectionCollection"/>
-public class ConnectionCollection : IConnectionCollection
+public class ConnectionCollection : IConnectionCollection, ICampaignSynchronization
 {
     public ConcurrentDictionary<NetPeer, IConnectionLogic> ConnectionStates { get; private set; } = new();
 
     public IEnumerable<IConnectionLogic> LoadingPeers => ConnectionStates
         .Select(conn => conn.Value)
         .Where(conn => conn.IsLoading);
+
+    public bool HasCompletedCampaignSynchronization(NetPeer peer)
+    {
+        if (!ConnectionStates.TryGetValue(peer, out var connection)) return false;
+
+        var state = connection.State;
+        return state is CampaignState || state is MissionState;
+    }
 
     private readonly IMessageBroker messageBroker;
     private readonly ConnectionContext connectionContext;
@@ -55,7 +68,10 @@ public class ConnectionCollection : IConnectionCollection
     internal void PlayerJoiningHandler(MessagePayload<PlayerConnected> obj)
     {
         var playerPeer = obj.What.PlayerPeer;
-        ConnectionStates.TryAdd(playerPeer, new ConnectionLogic(playerPeer, connectionContext));
+        if (ConnectionStates.TryAdd(playerPeer, new ConnectionLogic(playerPeer, connectionContext)))
+        {
+            BroadcastConnectedPlayersChanged();
+        }
     }
 
     internal void PlayerDisconnectedHandler(MessagePayload<PlayerDisconnected> obj)
@@ -65,6 +81,7 @@ public class ConnectionCollection : IConnectionCollection
         if (ConnectionStates.TryRemove(playerId, out IConnectionLogic logic))
         {
             logic.Dispose();
+            BroadcastConnectedPlayersChanged();
         }
 
         BroadcastLoadingStateIfChanged();
@@ -89,7 +106,10 @@ public class ConnectionCollection : IConnectionCollection
         messageBroker.Publish(this, new LoadingPlayersChanged(loadingCount));
     }
 
-    public IEnumerator<IConnectionState> GetEnumerator() => ConnectionStates.Values.GetEnumerator();
+    private void BroadcastConnectedPlayersChanged()
+    {
+        messageBroker.Publish(this, new ConnectedPlayersChanged(ConnectionStates.Count));
+    }
 
-    IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+    public ICollection<IConnectionLogic> GetSnapshot() => ConnectionStates.Values;
 }

@@ -1,4 +1,5 @@
-﻿using Common.Logging;
+﻿using Common;
+using Common.Logging;
 using Common.Messaging;
 using Common.Network;
 using Common.Util;
@@ -44,7 +45,7 @@ class AutoRegistryHandler<T> : IHandler where T : class
     private void Handle_InstanceCreated(MessagePayload<InstanceCreated<T>> payload)
     {
         
-        var id = $"Created_{ObjectManager.GetUniqueTypeId(payload.What.Instance)}";
+        var id = $"{AutoRegistryFactory.CreatedIdPrefix}{ObjectManager.GetUniqueTypeId(payload.What.Instance)}";
 
         if (payload.What.Instance is MBObjectBase mBObject)
         {
@@ -59,33 +60,37 @@ class AutoRegistryHandler<T> : IHandler where T : class
             Logger.Error("Unable to create new id for {type}", typeof(T).Name);
             return;
         }
+        if (!ObjectManager.TryGetHandleWithLogging(payload.What.Instance, out var handle)) return;
 
 
         if (Registry.Debug)
         {
-            Logger.Debug("[Server][{CallingMethod}] Created new instance of {type} with id {id}. {Callstack}",
+            Logger.Debug("[Server][{CallingMethod}] Created new instance of {type} with id {id}.",
                 $"{nameof(AutoRegistryHandler<T>)}.{nameof(Handle_InstanceCreated)}",
                 typeof(T).Name,
-                id,
-                Environment.StackTrace);
+                id);
         }
 
+        Network.SendAll(new NetworkCreateInstance<T>(id, handle));
+
         try { 
-            // Callback before sent on network
             Registry.OnServerCreated(payload.What.Instance, $"{typeof(T).Name}_{id}");
         }
         catch (Exception ex)
         {
             Logger.Error(ex, "Failed to run OnClientCreated for {MessageType}", payload.What.GetType());
         }
-
-        Network.SendAll(new NetworkCreateInstance<T>(id));
     }
 
     private void Handle_NetworkCreateInstance(MessagePayload<NetworkCreateInstance<T>> payload)
     {
         // TODO drop on loading clients
 
+        GameThread.RunSafe(() => CreateClientInstance(payload), context: $"NetworkCreate {typeof(T).Name}");
+    }
+
+    private void CreateClientInstance(MessagePayload<NetworkCreateInstance<T>> payload)
+    {
         var newInstance = ObjectHelper.SkipConstructor<T>();
 
         var id = payload.What.InstanceId;
@@ -98,7 +103,7 @@ class AutoRegistryHandler<T> : IHandler where T : class
             }
         }
 
-        if (!ObjectManager.AddExisting($"{typeof(T).Name}_{id}", newInstance))
+        if (!ObjectManager.AddExisting($"{typeof(T).Name}_{id}", newInstance, payload.What.InstanceHandle))
         {
             Logger.Error("Failed to create new id for {type} with id {id}", typeof(T).Name, payload.What.InstanceId);
             return;
@@ -106,9 +111,9 @@ class AutoRegistryHandler<T> : IHandler where T : class
 
         if (Registry.Debug)
         {
-            Logger.Debug("[Client][{CallingMethod}] Created new instance of {type} with id {id}.", 
+            Logger.Debug("[Client][{CallingMethod}] Created new instance of {type} with id {id}.",
                 $"{nameof(AutoRegistryHandler<T>)}.{nameof(Handle_NetworkCreateInstance)}",
-                typeof(T).Name, 
+                typeof(T).Name,
                 payload.What.InstanceId);
         }
 
@@ -126,6 +131,7 @@ class AutoRegistryHandler<T> : IHandler where T : class
     private void Handle_InstanceDestroyed(MessagePayload<InstanceDestroyed<T>> payload)
     {
         if (!ObjectManager.TryGetIdWithLogging(payload.What.Instance, out string id)) return;
+        if (!ObjectManager.TryGetHandleWithLogging(payload.What.Instance, out var handle)) return;
 
         try
         {
@@ -139,41 +145,48 @@ class AutoRegistryHandler<T> : IHandler where T : class
 
         if (Registry.Debug)
         {
-            Logger.Debug("[Server][{CallingMethod}] Destroyed instance of {type} with id {id}. {Callstack}",
+            Logger.Debug("[Server][{CallingMethod}] Destroyed instance of {type} with id {id}.",
                 $"{nameof(AutoRegistryHandler<T>)}.{nameof(Handle_InstanceDestroyed)}",
                 typeof(T).Name,
-                id,
-                Environment.StackTrace);
+                id);
         }
 
         ObjectManager.Remove(payload.What.Instance);
 
-        Network.SendAll(new NetworkDestroyInstance<T>(id));
+        Network.SendAll(new NetworkDestroyInstance<T>(handle));
     }
 
     private void Handle_NetworkDestroyInstance(MessagePayload<NetworkDestroyInstance<T>> payload)
     {
         // TODO drop on loading clients
 
-        if (!ObjectManager.TryGetObjectWithLogging(payload.What.InstanceId, out T obj)) return;
-
-        if (Registry.Debug)
+        // Resolve and tear down on the game-loop thread, in queue order with the marshaled AutoSync
+        // applies, so a destroy whose object is already gone (e.g. a duplicate) is dropped instead of
+        // tearing down twice.
+        GameThread.RunSafe(() =>
         {
-            Logger.Debug("[Client][{CallingMethod}] Destroyed instance of {type} with id {id}",
-                $"{nameof(AutoRegistryHandler<T>)}.{nameof(Handle_NetworkDestroyInstance)}",
-                typeof(T).Name,
-                payload.What.InstanceId);
-        }
+            if (!ObjectManager.TryGetObjectWithLogging(payload.What.InstanceHandle, out T obj)) return;
+            if (!ObjectManager.TryGetIdWithLogging(obj, out var id)) return;
 
-        try { 
-            // Callback before object is removed from registry
-            Registry.OnClientDestroyed(obj, payload.What.InstanceId);
-        }
-        catch (Exception ex)
-        {
-            Logger.Error(ex, "Failed to run OnClientCreated for {MessageType}", payload.What.GetType());
-        }
+            if (Registry.Debug)
+            {
+                Logger.Debug("[Client][{CallingMethod}] Destroyed instance of {type} with id {id}",
+                    $"{nameof(AutoRegistryHandler<T>)}.{nameof(Handle_NetworkDestroyInstance)}",
+                    typeof(T).Name,
+                    id);
+            }
 
-        ObjectManager.Remove(obj);
+            try
+            {
+                // Callback before object is removed from registry
+                Registry.OnClientDestroyed(obj, id);
+            }
+            catch (Exception ex)
+            {
+                Logger.Error(ex, "Failed to run OnClientDestroyed for {MessageType}", payload.What.GetType());
+            }
+
+            ObjectManager.Remove(obj);
+        }, context: $"NetworkDestroy {typeof(T).Name}");
     }
 }

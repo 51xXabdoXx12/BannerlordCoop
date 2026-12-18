@@ -1,15 +1,11 @@
 ﻿using Common;
-using Common.Extensions;
 using Common.Messaging;
 using Common.Util;
 using GameInterface.Policies;
 using GameInterface.Services.Villages.Messages;
 using HarmonyLib;
-using System;
-using System.Reflection;
 using TaleWorlds.CampaignSystem.Settlements;
 using static TaleWorlds.CampaignSystem.Settlements.Village;
-
 
 namespace GameInterface.Services.Villages.Patches;
 
@@ -32,17 +28,17 @@ internal class VillagePatches
 
         if (ModInformation.IsClient) return false;
         if (__instance._villageState == value) return false;
-        
+
         var message = new VillageStateChanged(__instance, (int)value);
-        MessageBroker.Instance.Publish(__instance, message);    
+        MessageBroker.Instance.Publish(__instance, message);
         return true;
     }
 
     public static void RunVillageStateChange(Village village, VillageStates state)
     {
-        GameLoopRunner.RunOnMainThread(() =>
+        GameThread.RunSafe(() =>
         {
-            using(new AllowedThread())
+            using (new AllowedThread())
             {
                 village.VillageState = state;
                 village.Settlement.Party.SetLevelMaskIsDirty();
@@ -57,30 +53,6 @@ internal class VillagePatches
     [HarmonyPrefix]
     private static bool BoundPrefix() => true;
 
-
-    [HarmonyPatch(nameof(Village.Hearth), MethodType.Setter)]
-    [HarmonyPrefix]
-    private static bool HearthPrefix(ref Village __instance, ref float value)
-    {
-        if (CallOriginalPolicy.IsOriginalAllowed()) return true;
-
-        if (ModInformation.IsClient) return false;
-
-        var message = new VillageHearthChanged(__instance, value);
-        MessageBroker.Instance.Publish(__instance, message);
-        return true;
-    }
-
-    public static void ChangeHearth(Village village, float Hearth)
-    {
-        GameLoopRunner.RunOnMainThread(() =>
-        {
-            using (new AllowedThread())
-            {
-                village.Hearth = Hearth;
-            }
-        });
-    }
 
     [HarmonyPatch(nameof(Village.TradeBound), MethodType.Setter)]
     [HarmonyPrefix]
@@ -100,7 +72,7 @@ internal class VillagePatches
 
     internal static void RunTradeBoundChange(Village village, Settlement tradebound)
     {
-        GameLoopRunner.RunOnMainThread(() =>
+        GameThread.RunSafe(() =>
         {
             using (new AllowedThread())
             {
@@ -125,7 +97,7 @@ internal class VillagePatches
 
     internal static void RunTradeTaxChange(Village village, int tradeTaxAccumulated)
     {
-        GameLoopRunner.RunOnMainThread(() =>
+        GameThread.RunSafe(() =>
         {
             using (new AllowedThread())
             {
@@ -149,7 +121,7 @@ internal class VillagePatches
 
     internal static void RunLastDemandTimeSatisified(Village village, float LastDemandSatisfiedTime)
     {
-        GameLoopRunner.RunOnMainThread(() =>
+        GameThread.RunSafe(() =>
         {
             using (new AllowedThread())
             {

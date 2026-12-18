@@ -1,16 +1,22 @@
 ﻿using Common;
 using Common.Logging;
 using Common.Messaging;
+using GameInterface.Localization;
+using GameInterface.Policies;
 using GameInterface.Services.GameState.Messages;
 using GameInterface.Services.Heroes;
+using GameInterface.Services.Modules;
 using GameInterface.Services.UI.Interfaces;
 using SandBox;
 using Serilog;
 using System;
 using System.Linq;
+using TaleWorlds.CampaignSystem.AdvancedStartOptions;
 using TaleWorlds.CampaignSystem;
 using TaleWorlds.Core;
 using TaleWorlds.Engine;
+using TaleWorlds.Library;
+using TaleWorlds.Localization;
 using TaleWorlds.MountAndBlade;
 using TaleWorlds.SaveSystem;
 using TaleWorlds.SaveSystem.Load;
@@ -19,10 +25,22 @@ namespace GameInterface.Services.GameState.Interfaces;
 
 public interface IGameStateInterface : IGameAbstraction
 {
+    /// <summary>
+    /// Ends the campaign on the game thread. Leaving is ordered ahead of any game-thread work queued after this
+    /// returns, but the main menu may not be active yet.
+    /// </summary>
     void GoToMainMenu();
     void StartNewGame();
+    /// <summary>
+    /// Queues loading a transferred save on the game thread and returns without waiting for it.
+    /// </summary>
     void LoadSaveData(byte[] saveData);
     void LoadGame(string saveName);
+
+    /// <summary>
+    /// Loads the named save, or starts a new campaign when no save has that name.
+    /// </summary>
+    void LoadGameOrStartNew(string saveName);
     void EndGame();
 }
 
@@ -31,10 +49,32 @@ internal class GameStateInterface : IGameStateInterface
     private static readonly ILogger Logger = LogManager.GetLogger<GameStateInterface>();
 
     private readonly IMessageBroker messageBroker;
+    private readonly Action endGame;
+    private readonly Func<SaveGameFileInfo[]> getSaveFiles;
+    private readonly Action<SaveGameFileInfo> forceLoadSave;
+    private readonly Action<byte[]> loadTransferredSave;
+    private readonly INavalSaveCompatibility navalSaveCompatibility;
+    private readonly ILoadingInterface loadingInterface;
 
-    public GameStateInterface(IMessageBroker messageBroker)
+    public GameStateInterface(IMessageBroker messageBroker, INavalSaveCompatibility navalSaveCompatibility,
+        ILoadingInterface loadingInterface)
+        : this(messageBroker, MBGameManager.EndGame, () => MBSaveLoad.GetSaveFiles(null), ForceLoadSave,
+            LoadTransferredSave, navalSaveCompatibility, loadingInterface)
+    {
+    }
+
+    // Lets tests replace the engine's end-game, save listing, forced load and transferred save load.
+    internal GameStateInterface(IMessageBroker messageBroker, Action endGame, Func<SaveGameFileInfo[]> getSaveFiles,
+        Action<SaveGameFileInfo> forceLoadSave, Action<byte[]> loadTransferredSave,
+        INavalSaveCompatibility navalSaveCompatibility, ILoadingInterface loadingInterface)
     {
         this.messageBroker = messageBroker;
+        this.endGame = endGame;
+        this.getSaveFiles = getSaveFiles;
+        this.forceLoadSave = forceLoadSave;
+        this.loadTransferredSave = loadTransferredSave;
+        this.navalSaveCompatibility = navalSaveCompatibility;
+        this.loadingInterface = loadingInterface;
     }
 
     public void GoToMainMenu()
@@ -47,10 +87,12 @@ internal class GameStateInterface : IGameStateInterface
 
     public void LoadSaveData(byte[] saveData)
     {
-        GameLoopRunner.RunOnMainThread(() => InteralLoadSaveGame(saveData), blocking: true);
+        messageBroker.Publish(this, new GameLoadStarted());
+        // Queued, not awaited, so the load is never dropped for starting late
+        GameThread.RunSafe(() => loadTransferredSave(saveData), context: nameof(LoadSaveData));
     }
 
-    private void InteralLoadSaveGame(byte[] saveData)
+    private static void LoadTransferredSave(byte[] saveData)
     {
         if (saveData == null) throw new ArgumentNullException($"Received save data was null");
 
@@ -60,35 +102,115 @@ internal class GameStateInterface : IGameStateInterface
         }
 
         ISaveDriver driver = new CoopInMemSaveDriver(saveData);
-        LoadResult loadResult = SaveManager.Load("", driver, loadAsLateInitialize: true);
+        LoadResult loadResult;
+
+        // SaveManager fills objects on NativeParallelDriver workers. A normal AllowedThread scope only
+        // affects this game thread, leaving AutoSync patches active on those workers. Keep every
+        // CallOriginalPolicy-gated patch on its original path until the synchronous load joins its workers.
+        using (CallOriginalPolicy.AllowOriginalsOnAllThreads())
+        {
+            loadResult = SaveManager.Load("", driver, loadAsLateInitialize: true);
+        }
+
+        var loadedGame = (Game)loadResult.Root;
+        var loadedCampaign = (Campaign)loadedGame.GameType;
+        ClearTransferredMapNotices(loadedCampaign.CampaignInformationManager);
         MBGameManager.StartNewGame(new SandBoxGameManager(loadResult));
+    }
+
+    internal static void ClearTransferredMapNotices(CampaignInformationManager informationManager)
+    {
+        // A headless server cannot dismiss map notices, so its save contains the campaign's accumulated
+        // UI backlog. Only network-transferred saves use this load path; live notices remain intact.
+        informationManager._mapNotices.Clear();
     }
 
     public void StartNewGame()
     {
-        GameLoopRunner.RunOnMainThread(() =>
-        {
-            MBGameManager.StartNewGame(new SandBoxGameManager(() => new Campaign(CampaignGameMode.Campaign)));
-        });
+        messageBroker.Publish(this, new GameLoadStarted());
+        GameThread.RunSafe(StartNewCampaign, context: nameof(StartNewGame));
     }
 
     public void LoadGame(string saveName)
     {
-        GameLoopRunner.RunOnMainThread(() =>
+        LoadSave(saveName, () => Logger.Error("Failed to load save with name {SaveName}", saveName));
+    }
+
+    public void LoadGameOrStartNew(string saveName)
+    {
+        LoadSave(saveName, () =>
         {
-            var save = MBSaveLoad.GetSaveFiles(null).SingleOrDefault(x => x.Name == saveName);
+            Logger.Information("No save named {SaveName}, starting a new campaign", saveName);
+            StartNewCampaign();
+        });
+    }
+
+    // Loads the named save on the game thread, blocking until it started, or runs onMissing there when no save has that name.
+    private void LoadSave(string saveName, Action onMissing)
+    {
+        messageBroker.Publish(this, new GameLoadStarted());
+        GameThread.Run(() =>
+        {
+            var save = getSaveFiles().SingleOrDefault(x => x.Name == saveName);
 
             if (save == null)
             {
-                Logger.Error("Failed to load save with name {SaveName}", saveName);
+                onMissing();
                 return;
             }
 
-            SandBoxSaveHelper.TryLoadSave(save, StartGame, null);
+            if (RefuseNavalMismatch(save)) return;
+
+            forceLoadSave(save);
         }, blocking: true);
     }
 
-    private void StartGame(LoadResult loadResult)
+    // The forced load below skips vanilla's NavalDLC added/removed check, so a mismatched save is refused here instead.
+    private bool RefuseNavalMismatch(SaveGameFileInfo save)
+    {
+        TextObject refusal = navalSaveCompatibility.GetHostRefusal(save.Name, save.MetaData.GetModules());
+        if (refusal == null) return false;
+
+        Logger.Error("Refusing to host save {SaveName}: its NavalDLC status differs from War Sails ({WarSailsEnabled})",
+            save.Name, ModInformation.IsNavalEnabled);
+        loadingInterface.HideLoadingScreen();
+        InformationText.Show(refusal);
+        return true;
+    }
+
+    // Starts a new sandbox campaign; game thread only.
+    private static void StartNewCampaign()
+    {
+        MBGameManager.StartNewGame(new SandBoxGameManager(() => new Campaign(CampaignGameMode.Campaign, new AdvancedStartOptionsData())));
+    }
+
+    private static void ForceLoadSave(SaveGameFileInfo save)
+    {
+        LogModuleCompatibilityMismatches(save);
+
+        SandBoxSaveHelper.LoadGameAction(save, StartGame, null);
+    }
+
+    private static void LogModuleCompatibilityMismatches(SaveGameFileInfo save)
+    {
+        try
+        {
+            foreach (var mismatch in SandBoxSaveHelper.CheckMetaDataCompatibilityErrors(save.MetaData))
+            {
+                Logger.Warning(
+                    "Save {SaveName} module mismatch: {ModuleId} ({MismatchType}). Forcing load anyway.",
+                    save.Name,
+                    mismatch.ModuleId,
+                    mismatch.Type);
+            }
+        }
+        catch (Exception e)
+        {
+            Logger.Warning(e, "Unable to evaluate module compatibility for save {SaveName}. Forcing load anyway.", save.Name);
+        }
+    }
+
+    private static void StartGame(LoadResult loadResult)
     {
         MBGameManager.StartNewGame(new SandBoxGameManager(loadResult));
         MouseManager.ShowCursor(false);
@@ -96,8 +218,9 @@ internal class GameStateInterface : IGameStateInterface
 
     public void EndGame()
     {
-        GameLoopRunner.RunOnMainThread(MBGameManager.EndGame, blocking: true);
-
-        messageBroker.Publish(this, new MainMenuEntered());
+        // A disconnect handled on the poller must still leave the campaign when this call expires before it starts.
+        GameThread.RunCleanupSafe(endGame);
+        // MBGameManager.EndGame is async void, so returning here does not mean InitialState is
+        // active yet. MainMenuEnteredPatch publishes once InitialState.OnActivate actually runs.
     }
 }

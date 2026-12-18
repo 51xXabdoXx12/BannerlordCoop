@@ -1,11 +1,5 @@
 ﻿using Common.Serialization;
-using Microsoft.VisualStudio.TestPlatform.Utilities;
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Text;
 using System.Text.Json.Serialization;
-using System.Threading.Tasks;
 
 namespace Common.Tests.Serialization
 {
@@ -18,15 +12,6 @@ namespace Common.Tests.Serialization
     public class JsonFileIOTests
     {
         private const string OUTPUT_PATH = "./TestFile.json";
-
-        [Fact]
-        public void Write()
-        {
-            IJsonFileIO fileIO = new JsonFileIO();
-
-            fileIO.WriteToFile(OUTPUT_PATH, new TestClass("SomeValue"));
-            fileIO.WriteToFile(OUTPUT_PATH, new TestClass("SomeValue2"));
-        }
 
         [Fact]
         public void WriteInvalidPath()

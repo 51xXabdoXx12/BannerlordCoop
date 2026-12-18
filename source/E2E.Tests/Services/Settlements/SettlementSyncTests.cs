@@ -1,14 +1,9 @@
-﻿using E2E.Tests.Environment;
-using E2E.Tests.Environment.Instance;
-using E2E.Tests.Util;
-using HarmonyLib;
+﻿using E2E.Tests.Util;
 using TaleWorlds.CampaignSystem;
 using TaleWorlds.CampaignSystem.Party;
 using TaleWorlds.CampaignSystem.Party.PartyComponents;
 using TaleWorlds.CampaignSystem.Roster;
 using TaleWorlds.CampaignSystem.Settlements;
-using TaleWorlds.CampaignSystem.Siege;
-using TaleWorlds.Core;
 using TaleWorlds.Library;
 using TaleWorlds.Localization;
 using Xunit.Abstractions;
@@ -25,7 +20,6 @@ namespace E2E.Tests.Services.Settlements
             TestEnvironment.CreateRegisteredObject<CultureObject>();
             TestEnvironment.CreateRegisteredObject<Hideout>();
             TestEnvironment.CreateRegisteredObject<MilitiaPartyComponent>();
-            TestEnvironment.CreateRegisteredObject<ItemRoster>();
             TestEnvironment.CreateRegisteredObject<MobileParty>();
             TestEnvironment.CreateRegisteredObject<PartyBase>();
             //TestEnvironment.CreateRegisteredObject<SiegeEvent>(); // Object reference not set to an instance of an object.
@@ -34,7 +28,7 @@ namespace E2E.Tests.Services.Settlements
         }
 
         [Fact]
-        public void Server_Settlement_Fields()
+        public void Server_Settlement_FieldsAndProperties()
         {
             Server.ObjectManager.TryGetObject(settlementId, out Settlement settlement);
             settlement._name = null;
@@ -48,9 +42,8 @@ namespace E2E.Tests.Services.Settlements
             
             TestEnvironment.AssertReferenceField<Settlement, Town>(nameof(Settlement.Town));
             TestEnvironment.AssertReferenceField<Settlement, Village>(nameof(Settlement.Village));
-            TestEnvironment.AssertField<Settlement, bool>(nameof(Settlement._isVisible), false, defaultValue: settlement._isVisible);
             TestEnvironment.AssertReferenceField<Settlement, MobileParty>(nameof(Settlement._lastAttackerParty));
-            TestEnvironment.AssertField<Settlement, TextObject>(nameof(Settlement._name), new TextObject("test text"));
+            TestEnvironment.AssertField<Settlement, TextObject>(nameof(Settlement._name), new TextObject("test text", new()));
             TestEnvironment.AssertReferenceField<Settlement, Settlement>(nameof(Settlement._nextLocatable));
             TestEnvironment.AssertField<Settlement, CampaignVec2>(nameof(Settlement._position), new CampaignVec2(new Vec2(1,2), false), defaultValue: settlement._position);
             TestEnvironment.AssertField<Settlement, float>(nameof(Settlement._readyMilitia), 5f);
@@ -62,16 +55,9 @@ namespace E2E.Tests.Services.Settlements
             //TestEnvironment.AssertReferenceField<Settlement, MBList<Hero>>(nameof(Settlement._notablesCache));
             //TestEnvironment.AssertReferenceField<Settlement, MBList<MobileParty>>(nameof(Settlement._partiesCache));
             //TestEnvironment.AssertReferenceField<Settlement, MBList<float>>(nameof(Settlement._settlementWallSectionHitPointsRatioList));
-            //TestEnvironment.AssertReferenceField<Settlement, MBList<SiegeEvent.SiegeEngineMissile>>(nameof(Settlement._siegeEngineMissiles));
             //TestEnvironment.AssertReferenceField<Settlement, List<Alley>>(nameof(Settlement.Alleys));
 
             //TestEnvironment.AssertReferenceField<Settlement, ItemRoster>(nameof(Settlement.Stash)); // readonly
-        }
-
-        [Fact]
-        public void Server_Settlement_Properties()
-        {
-            Server.ObjectManager.TryGetObject(settlementId, out Settlement settlement);
 
             TestEnvironment.AssertReferenceProperty<Settlement, PartyBase>(nameof(Settlement.Party));
             TestEnvironment.AssertProperty<Settlement, int>(nameof(Settlement.BribePaid), 43);

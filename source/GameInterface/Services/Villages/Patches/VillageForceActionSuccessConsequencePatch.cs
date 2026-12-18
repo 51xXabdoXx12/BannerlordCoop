@@ -1,0 +1,44 @@
+﻿using Common.Logging;
+using Common.Messaging;
+using GameInterface.Policies;
+using GameInterface.Services.MapEvents.Extensions;
+using GameInterface.Services.Villages.Messages;
+using HarmonyLib;
+using Serilog;
+using TaleWorlds.CampaignSystem.CampaignBehaviors;
+using TaleWorlds.CampaignSystem.Encounters;
+
+namespace GameInterface.Services.Villages.Patches;
+
+/// <summary>Routes force-action Continue through server validation and battle finalization.</summary>
+[HarmonyPatch(typeof(VillageHostileActionCampaignBehavior))]
+internal class VillageForceActionSuccessConsequencePatch
+{
+    private static readonly ILogger Logger = LogManager.GetLogger<VillageForceActionSuccessConsequencePatch>();
+
+    [HarmonyPatch(nameof(VillageHostileActionCampaignBehavior.village_force_supplies_ended_successfully_on_consequence))]
+    [HarmonyPrefix]
+    private static bool ForceSuppliesPrefix() => HandleContinue();
+
+    [HarmonyPatch(nameof(VillageHostileActionCampaignBehavior.village_force_volunteers_ended_successfully_on_consequence))]
+    [HarmonyPrefix]
+    private static bool ForceVolunteersPrefix() => HandleContinue();
+
+    private static bool HandleContinue()
+    {
+        if (CallOriginalPolicy.IsOriginalAllowed()) return true;
+
+        var mapEvent = PlayerEncounter.Battle;
+        if (!mapEvent.IsOpen())
+        {
+            Logger.Debug(
+                "Ignoring force-action Continue because battle {MapEventId} is not open ({BattleState})",
+                mapEvent?.StringId,
+                mapEvent?.BattleState);
+            return false;
+        }
+
+        MessageBroker.Instance.Publish(mapEvent, new ForceActionConclusionAttempted(mapEvent));
+        return false;
+    }
+}

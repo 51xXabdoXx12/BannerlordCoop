@@ -1,13 +1,8 @@
-﻿using Common.Extensions;
-using Common.Logging;
+﻿using Common.Logging;
+using GameInterface.Services.MobileParties.Extensions;
 using GameInterface.Services.ObjectManager;
-using HarmonyLib;
 using Serilog;
-using System;
-using System.Reflection;
 using TaleWorlds.CampaignSystem;
-using TaleWorlds.CampaignSystem.Party;
-using TaleWorlds.Library;
 
 namespace GameInterface.Services.Armies.Extensions;
 
@@ -34,5 +29,26 @@ internal static class ArmyExtensions
         }
 
         return id;
+    }
+
+    /// <summary>
+    /// Checks to see if an army includes at least one player party.
+    /// </summary>
+    public static bool IsPlayerArmy(this Army army)
+    {
+        if (army is null)
+        {
+            Logger.Error("{parameterName} was null", nameof(army));
+            return false;
+        }
+
+        if (army.LeaderParty.IsPlayerParty()) return true;
+
+        foreach (var party in army.LeaderParty.AttachedParties)
+        {
+            if (party.IsPlayerParty()) return true;
+        }
+
+        return false;
     }
 }

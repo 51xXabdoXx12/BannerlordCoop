@@ -1,8 +1,5 @@
-﻿using ProtoBuf;
-using System;
-using System.Collections.Generic;
-using System.Text;
-using Common.Messaging;
+﻿using Common.Messaging;
+using ProtoBuf;
 
 namespace GameInterface.Services.Armies.Messages;
 
@@ -14,6 +11,7 @@ public readonly struct NetworkSetArmyAiBehaviorObject : ICommand
 {
     [ProtoMember(1)]
     public readonly string ArmyId;
+    // A null id explicitly clears the objective.
     [ProtoMember(2)]
     public readonly string AiBehaviorObjectId;
     [ProtoMember(3)]

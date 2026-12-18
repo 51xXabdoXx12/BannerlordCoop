@@ -1,15 +1,16 @@
 ﻿using GameInterface.AutoSync;
-using GameInterface.DynamicSync;
 using HarmonyLib;
 using TaleWorlds.CampaignSystem.Settlements;
 
 namespace GameInterface.Services.TownMarketDatas
 {
-    internal class TownMarketDataSync : IDynamicSync
+    internal class TownMarketDataSync : IAutoSync
     {
-        public TownMarketDataSync(DynamicSyncRegistry autoSyncBuilder)
+        public TownMarketDataSync(AutoSyncRegistry autoSyncBuilder)
         {
             autoSyncBuilder.AddField(AccessTools.Field(typeof(TownMarketData), nameof(TownMarketData._town)));
+            // Dictionary<ItemCategory, ItemData>: keys sync by reference, values via ItemDataSurrogate
+            autoSyncBuilder.AddField(AccessTools.Field(typeof(TownMarketData), nameof(TownMarketData._itemDict)));
         }
     }
 }

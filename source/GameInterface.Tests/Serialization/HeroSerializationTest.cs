@@ -1,31 +1,20 @@
 ﻿using Autofac;
 using Common.Extensions;
+using Common.Serialization;
 using GameInterface.Serialization;
 using GameInterface.Serialization.External;
 using GameInterface.Services.ObjectManager;
 using GameInterface.Tests.Bootstrap;
 using GameInterface.Tests.Bootstrap.Modules;
+using GameInterface.Tests.Serialization.Helpers;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
-using System.Runtime.Serialization;
 using TaleWorlds.CampaignSystem;
-using TaleWorlds.CampaignSystem.CharacterDevelopment;
-using TaleWorlds.CampaignSystem.Party;
-using TaleWorlds.CampaignSystem.Party.PartyComponents;
-using TaleWorlds.CampaignSystem.Settlements;
-using TaleWorlds.CampaignSystem.Settlements.Workshops;
 using TaleWorlds.Core;
-using TaleWorlds.Library;
-using TaleWorlds.Localization;
 using TaleWorlds.ObjectSystem;
 using Xunit;
 using Xunit.Abstractions;
-using Common.Serialization;
-using TaleWorlds.CampaignSystem.Actions;
-using Common.Util;
-using TaleWorlds.CampaignSystem.Roster;
-using GameInterface.Tests.Serialization.Helpers;
 
 namespace GameInterface.Tests.Serialization.SerializerTests
 {
@@ -33,17 +22,13 @@ namespace GameInterface.Tests.Serialization.SerializerTests
     {
         private readonly ITestOutputHelper output;
 
-        IContainer container;
+        ILifetimeScope container;
         public HeroSerializationTest(ITestOutputHelper output)
         {
             this.output = output;
             GameBootStrap.Initialize();
 
-            ContainerBuilder builder = new ContainerBuilder();
-
-            builder.RegisterModule<SerializationTestModule>();
-
-            container = builder.Build();
+            container = SerializationTestContainer.BeginScope();
         }
 
         private void EnsureAllMemberCoverage(Hero hero)
@@ -73,7 +58,7 @@ namespace GameInterface.Tests.Serialization.SerializerTests
 
             package.Pack();
 
-            byte[] bytes = BinaryFormatterSerializer.Serialize(package);
+            byte[] bytes = BinaryPackageSerializer.Serialize(package);
 
             Assert.NotEmpty(bytes);
         }
@@ -97,15 +82,12 @@ namespace GameInterface.Tests.Serialization.SerializerTests
 
             package.Pack();
 
-            byte[] bytes = BinaryFormatterSerializer.Serialize(package);
+            byte[] bytes = BinaryPackageSerializer.SerializeCompressed(package);
 
             Assert.NotEmpty(bytes);
 
-            object obj = BinaryFormatterSerializer.Deserialize(bytes);
-
-            Assert.IsType<HeroBinaryPackage>(obj);
-
-            HeroBinaryPackage returnedPackage = (HeroBinaryPackage)obj;
+            HeroBinaryPackage returnedPackage =
+                BinaryPackageSerializer.DeserializeCompressed<HeroBinaryPackage>(bytes);
 
             var deserializeFactory = container.Resolve<IBinaryPackageFactory>();
             Hero newHero = returnedPackage.Unpack<Hero>(deserializeFactory);
@@ -144,6 +126,10 @@ namespace GameInterface.Tests.Serialization.SerializerTests
             Assert.Equal(heroData.HeroDeveloper.ToString(), newHero.HeroDeveloper?.ToString());
             Assert.Equal(heroData.StaticBodyProperties, newHero.BodyProperties.StaticProperties);
             AssertValuesEqual(heroData.VolunteerTypes, newHero.VolunteerTypes);
+            Assert.False(newHero.CanJoinArmy);
+            Assert.True(newHero.CanRaid);
+            Assert.False(newHero.CanDonateTroopsToGarrison);
+            Assert.True(newHero.CanHaveFleet);
         }
 
         private void AssertValuesEqual<T>(IEnumerable<T> values1, IEnumerable<T> values2)
@@ -190,11 +176,11 @@ namespace GameInterface.Tests.Serialization.SerializerTests
 
             package.Pack();
 
-            byte[] bytes = BinaryFormatterSerializer.Serialize(package);
+            byte[] bytes = BinaryPackageSerializer.Serialize(package);
 
             Assert.NotEmpty(bytes);
 
-            object obj = BinaryFormatterSerializer.Deserialize(bytes);
+            object obj = BinaryPackageSerializer.Deserialize(bytes);
 
             Assert.IsType<HeroBinaryPackage>(obj);
 

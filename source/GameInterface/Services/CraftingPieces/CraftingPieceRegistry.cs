@@ -1,5 +1,4 @@
-﻿using Common;
-using GameInterface.Registry.Auto;
+﻿using GameInterface.Registry.Auto;
 using GameInterface.Services.ObjectManager;
 using HarmonyLib;
 using Serilog;
@@ -26,7 +25,7 @@ internal class CraftingPieceRegistry : AutoRegistryBase<CraftingPiece>
     {
         foreach (var craftingPiece in MBObjectManager.Instance.GetObjects<CraftingPiece>(x => true))
         {
-            objectManager.AddExisting(craftingPiece.StringId, craftingPiece);
+            RegisterExistingObject(craftingPiece.StringId, craftingPiece);
         }
     }
 

@@ -1,14 +1,7 @@
-﻿using E2E.Tests.Environment;
-using Xunit.Abstractions;
+﻿using Common.Util;
+using E2E.Tests.Environment;
 using TaleWorlds.Core;
-using HarmonyLib;
-using E2E.Tests.Environment.Instance;
-using GameInterface.Services.Equipments.Patches;
-using TaleWorlds.CampaignSystem.Party;
-using TaleWorlds.CampaignSystem.Siege;
-using System.Xml.Linq;
-using TaleWorlds.ObjectSystem;
-using GameInterface.Services.Equipments.Messages;
+using Xunit.Abstractions;
 
 namespace E2E.Tests.Services.Equipments;
 
@@ -31,30 +24,84 @@ public class EquipmentCollectionTests : IDisposable
     [Fact]
     public void ServerUpdateEquipmentCollection_SyncAllClients()
     {
-        // Arrange
         var server = TestEnvironment.Server;
-        EquipmentElement element = new EquipmentElement();
-        // Act
+        string? copyId = null;
 
         server.Call(() =>
         {
             EquipmentId = TestEnvironment.CreateRegisteredObject<Equipment>();
             ItemObjectId = TestEnvironment.CreateRegisteredObject<ItemObject>();
-            Assert.True(server.ObjectManager.TryGetObject<Equipment>(EquipmentId, out var Equipment));
+            Assert.True(server.ObjectManager.TryGetObject<Equipment>(EquipmentId, out var equipment));
             Assert.True(server.ObjectManager.TryGetObject<ItemObject>(ItemObjectId, out var serverItemObject));
-            EquipmentElement element = new EquipmentElement(serverItemObject);
-            EquipmentCollectionPatches.ArrayAssignIntercept<EquipmentElement, ItemSlotsArrayUpdated>(Equipment._itemSlots, 0, element, Equipment);
-            Assert.Equal(element.Item, Equipment._itemSlots[0].Item);
-        });
 
-        // Assert
-        Assert.True(server.ObjectManager.TryGetObject<Equipment>(EquipmentId, out var Equip));
+            // The vanilla indexer stores the struct with a typed stelem, which the transpiler has to intercept
+            equipment[EquipmentIndex.Weapon0] = new EquipmentElement(serverItemObject);
+
+            Assert.Same(serverItemObject, equipment._itemSlots[0].Item);
+            Assert.Null(equipment._itemSlots[0].ItemModifier);
+
+            // The copy constructor fills the slots of an equipment the registry already sent
+            var copy = new Equipment(equipment);
+            Assert.True(server.ObjectManager.TryGetId(copy, out copyId));
+        });
 
         foreach (var client in TestEnvironment.Clients)
         {
             Assert.True(client.ObjectManager.TryGetObject<Equipment>(EquipmentId, out var clientEquipment));
-            Assert.Equal(element.Item, clientEquipment._itemSlots[0].Item);
+            Assert.True(client.ObjectManager.TryGetObject<Equipment>(copyId, out var clientCopy));
+            Assert.True(client.ObjectManager.TryGetObject<ItemObject>(ItemObjectId, out var clientItemObject));
+            Assert.Same(clientItemObject, clientEquipment._itemSlots[0].Item);
+            Assert.Null(clientEquipment._itemSlots[0].ItemModifier);
+            Assert.Same(clientItemObject, clientCopy._itemSlots[0].Item);
         }
+
+        server.Call(() =>
+        {
+            Assert.True(server.ObjectManager.TryGetObject<Equipment>(EquipmentId, out var equipment));
+
+            equipment[EquipmentIndex.Weapon0] = new EquipmentElement();
+
+            Assert.Null(equipment._itemSlots[0].Item);
+            Assert.Null(equipment._itemSlots[0].ItemModifier);
+        });
+
+        foreach (var client in TestEnvironment.Clients)
+        {
+            Assert.True(client.ObjectManager.TryGetObject<Equipment>(EquipmentId, out var clientEquipment));
+            Assert.Null(clientEquipment._itemSlots[0].Item);
+            Assert.Null(clientEquipment._itemSlots[0].ItemModifier);
+        }
+    }
+
+    [Fact]
+    public void ServerRewritesAnUnchangedSlot_ResetsAStaleClientCopy()
+    {
+        var server = TestEnvironment.Server;
+        var client = TestEnvironment.Clients.First();
+
+        EquipmentId = TestEnvironment.CreateRegisteredObject<Equipment>();
+        ItemObjectId = TestEnvironment.CreateRegisteredObject<ItemObject>();
+        var otherItemId = TestEnvironment.CreateRegisteredObject<ItemObject>();
+
+        server.Call(() => server.GetRegisteredObject<Equipment>(EquipmentId)[EquipmentIndex.Body] =
+            new EquipmentElement(server.GetRegisteredObject<ItemObject>(ItemObjectId)));
+
+        // Like an inventory screen equipping something the server then takes back
+        client.Call(() =>
+        {
+            using (new AllowedThread())
+            {
+                client.GetRegisteredObject<Equipment>(EquipmentId)[EquipmentIndex.Body] =
+                    new EquipmentElement(client.GetRegisteredObject<ItemObject>(otherItemId));
+            }
+        });
+
+        server.Call(() => server.GetRegisteredObject<Equipment>(EquipmentId)[EquipmentIndex.Body] =
+            new EquipmentElement(server.GetRegisteredObject<ItemObject>(ItemObjectId)));
+
+        client.Call(() => Assert.Same(
+            client.GetRegisteredObject<ItemObject>(ItemObjectId),
+            client.GetRegisteredObject<Equipment>(EquipmentId)[EquipmentIndex.Body].Item));
     }
 
     [Fact]
@@ -63,36 +110,31 @@ public class EquipmentCollectionTests : IDisposable
         // Arrange
         var server = TestEnvironment.Server;
 
-        EquipmentElement element = new EquipmentElement();
-
         server.Call(() =>
         {
             EquipmentId = TestEnvironment.CreateRegisteredObject<Equipment>();
             ItemObjectId = TestEnvironment.CreateRegisteredObject<ItemObject>();
-            Assert.True(server.ObjectManager.TryGetObject<Equipment>(EquipmentId, out var serverEquipment));
-            Assert.True(server.ObjectManager.TryGetObject<ItemObject>(ItemObjectId, out var serverItemObject));
-            element = new EquipmentElement(serverItemObject);
         });
-
-        foreach (var client in TestEnvironment.Clients)
-        {
-            Assert.True(client.ObjectManager.TryGetObject<Equipment>(EquipmentId, out var syncedEquipment));
-        }
 
         // Act
         var firstClient = TestEnvironment.Clients.First();
         firstClient.Call(() =>
         {
-            Assert.True(server.ObjectManager.TryGetObject<Equipment>(EquipmentId, out var clientEquipment));
-            Assert.True(server.ObjectManager.TryGetObject<ItemObject>(ItemObjectId, out var clientItemObject));
-            EquipmentCollectionPatches.ArrayAssignIntercept<EquipmentElement, ItemSlotsArrayUpdated>(clientEquipment._itemSlots, 0, element, clientEquipment);
+            Assert.True(firstClient.ObjectManager.TryGetObject<Equipment>(EquipmentId, out var clientEquipment));
+            Assert.True(firstClient.ObjectManager.TryGetObject<ItemObject>(ItemObjectId, out var clientItemObject));
+            clientEquipment[EquipmentIndex.Weapon0] = new EquipmentElement(clientItemObject);
+
+            // A local copy has no network id, so its slots stay writable on the client
+            var clone = clientEquipment.Clone();
+            clone[EquipmentIndex.Weapon0] = new EquipmentElement(clientItemObject);
+            Assert.Same(clientItemObject, clone[EquipmentIndex.Weapon0].Item);
         });
 
         // Assert
         foreach (var client in TestEnvironment.Clients)
         {
             Assert.True(client.ObjectManager.TryGetObject<Equipment>(EquipmentId, out var clientEquipment));
-            Assert.NotEqual(element.Item, clientEquipment._itemSlots[0].Item);
+            Assert.Null(clientEquipment._itemSlots[0].Item);
         }
     }
 }

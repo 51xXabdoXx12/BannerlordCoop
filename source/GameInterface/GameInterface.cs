@@ -1,28 +1,62 @@
-﻿using GameInterface.DynamicSync;
+﻿using GameInterface.AutoSync;
 using HarmonyLib;
 using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Linq;
 
 namespace GameInterface;
 
 public interface IGameInterface : IDisposable
 {
     void PatchAll();
+    void PatchGameStarted();
     void UnpatchAll();
 }
 
 public class GameInterface : IGameInterface
 {
     public const string HARMONY_STATIC_FIXES_CATEGORY = "HarmonyStaticFixes";
-    
-    private readonly Harmony harmony;
-    private readonly IDynamicSyncPatchCollector patchCollector;
-    private readonly DynamicSyncPatcher dynamicSyncPatcher;
+    public const string HARMONY_UI_LOADING_CATEGORY = "UILoadingPatches";
 
-    public GameInterface(Harmony harmony, IDynamicSyncPatchCollector patchCollector, DynamicSyncPatcher dynamicSyncPatcher)
+    // Applied at boot by CoopMod so it is active before native first-time minor-faction initialization
+    public const string HARMONY_CONFIGURED_MINOR_FACTION_CATEGORY = "ConfiguredMinorFactionPatches";
+
+    public const string HARMONY_GAME_STARTED_CATEGORY = "GameStartedPatches";
+
+    // Quest framework and per-quest patches, applied only while the quest feature flag is on
+    public const string HARMONY_QUESTS_CATEGORY = "QuestPatches";
+
+    // War Sails (NavalDLC) campaign patches, applied only while NavalDLC co-op is active
+    public const string HARMONY_NAVAL_CATEGORY = "NavalPatches";
+
+    private const string PatchingFailedEarlierMessage =
+        "Patching failed earlier in this session. Restart Bannerlord before joining or hosting again.";
+
+    internal static bool gameStartedPatchesApplied;
+
+    // Patches outlive the container, so a later attempt would otherwise take the reconnect path over a partial install.
+    private static readonly ConcurrentDictionary<string, Exception> failedPatchAttempts =
+        new ConcurrentDictionary<string, Exception>();
+
+    private readonly Harmony harmony;
+    private readonly IAutoSyncPatchCollector patchCollector;
+    private readonly IAutoSyncPatcher autoSyncPatcher;
+    private readonly IGameInterfacePatchInstaller patchInstaller;
+    private readonly IEnumerable<HarmonyPatchCategoryRegistration> patchCategories;
+
+    public GameInterface(
+        Harmony harmony,
+        IAutoSyncPatchCollector patchCollector,
+        IAutoSyncPatcher autoSyncPatcher,
+        IGameInterfacePatchInstaller patchInstaller,
+        IEnumerable<HarmonyPatchCategoryRegistration> patchCategories)
     {
         this.harmony = harmony;
         this.patchCollector = patchCollector;
-        this.dynamicSyncPatcher = dynamicSyncPatcher;
+        this.autoSyncPatcher = autoSyncPatcher;
+        this.patchInstaller = patchInstaller;
+        this.patchCategories = patchCategories;
     }
 
     public void Dispose()
@@ -31,19 +65,64 @@ public class GameInterface : IGameInterface
 
     public void PatchAll()
     {
-        // NOTE: Patching in constructor causes issues with tests and CI
-        if (Harmony.HasAnyPatches(harmony.Id)) return;
+        if (failedPatchAttempts.TryGetValue(harmony.Id, out Exception earlierFailure))
+        {
+            throw new InvalidOperationException(PatchingFailedEarlierMessage, earlierFailure);
+        }
 
-        var assembly = typeof(GameInterface).Assembly;
+        if (Harmony.HasAnyPatches(harmony.Id))
+        {
+            // Reconnect skips the install below, so handlers torn down on disconnect must be rebound here.
+            autoSyncPatcher.RebindHandlers();
+            return;
+        }
 
-        harmony.PatchCategory(assembly, HARMONY_STATIC_FIXES_CATEGORY);
-        harmony.PatchAllUncategorized(assembly);
-        dynamicSyncPatcher.PatchAll();
+        try
+        {
+            PatchAllCore();
+        }
+        catch (Exception e)
+        {
+            // UnpatchAll is disabled, so whatever was applied before the failure stays for the whole process.
+            if (Harmony.HasAnyPatches(harmony.Id))
+            {
+                failedPatchAttempts.TryAdd(harmony.Id, e);
+            }
+
+            throw;
+        }
+    }
+
+    private void PatchAllCore()
+    {
+        patchInstaller.Install(harmony);
+
+        foreach (HarmonyPatchCategoryRegistration patchCategory in patchCategories)
+        {
+            // Left for PatchGameStarted, which runs once AutoSync has patched its targets.
+            if (patchCategory.Category == HARMONY_GAME_STARTED_CATEGORY) continue;
+
+            patchCategory.Apply(harmony);
+        }
+
+        autoSyncPatcher.PatchAll();
+    }
+
+    public void PatchGameStarted()
+    {
+        if (gameStartedPatchesApplied) return;
+
+        harmony.PatchCategory(typeof(GameInterface).Assembly, HARMONY_GAME_STARTED_CATEGORY);
+        if (AutoSyncPatcher.Assembly != null)
+            harmony.PatchCategory(AutoSyncPatcher.Assembly, HARMONY_GAME_STARTED_CATEGORY);
+        foreach (var patchCategory in patchCategories.Where(registration => registration.Category == HARMONY_GAME_STARTED_CATEGORY))
+            patchCategory.Apply(harmony);
+        gameStartedPatchesApplied = true;
     }
 
     public void UnpatchAll()
     {
-        // Unpatching is disabled due to double ctor patch bug
+        // Disabled: container disposal relies on patches staying live through teardown.
         return;
 
         patchCollector.UnpatchAll();
