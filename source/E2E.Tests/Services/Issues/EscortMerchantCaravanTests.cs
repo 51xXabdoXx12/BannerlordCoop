@@ -1,7 +1,7 @@
 ﻿using Common.Util;
 using E2E.Tests.Environment;
 using Common;
-using Common.Messaging;
+using Coop.Api.Messaging;
 using Common.Network;
 using Common.Network.Messages;
 using E2E.Tests.Environment.Instance;
@@ -440,6 +440,7 @@ public class EscortMerchantCaravanTests : IDisposable
         {
             var caravan = Server.GetRegisteredObject<MobileParty>(caravanId);
             var destination = Server.GetRegisteredObject<Settlement>(destinationId);
+            // Run the AI update the next tick would, applying the route ReleaseParty queued.
             caravan.Ai.CheckPartyNeedsUpdate();
             Assert.False(caravan.Ai.IsDisabled);
             Assert.Same(destination, caravan.TargetSettlement);

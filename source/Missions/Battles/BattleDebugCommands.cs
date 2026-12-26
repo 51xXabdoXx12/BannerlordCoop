@@ -1,4 +1,4 @@
-﻿using Common.Commands;
+﻿using Coop.Api.Commands;
 using Common;
 using Common.Logging;
 using Serilog;
@@ -1166,7 +1166,7 @@ internal static class BattleDebugCommands
                 case "restore":
                     return RestoreWieldTest();
                 case "status":
-                    return Failed(wieldTestActive
+                    return Succeeded(wieldTestActive
                         ? $"WIELD_TEST active agent={wieldTestAgentId:D}"
                         : "WIELD_TEST inactive");
                 default:

@@ -1,5 +1,5 @@
 ﻿using Common;
-using Common.Messaging;
+using Coop.Api.Messaging;
 using Common.Network;
 using Common.Network.Coalescing;
 using Common.PacketHandlers;
@@ -679,9 +679,7 @@ public class ServerJoinAdmissionTests
 
         public bool TryAdmit(Action register) => admission.TryAdmit(register);
 
-        public bool TryCloseForEmptyStop() => admission.TryCloseForEmptyStop();
-
-        public void ReleaseEmptyStop() => admission.ReleaseEmptyStop();
+        public bool TryCloseForEmptyStop(out IDisposable emptyStopHold) => admission.TryCloseForEmptyStop(out emptyStopHold);
 
         public void Dispose() => Closing.Dispose();
     }

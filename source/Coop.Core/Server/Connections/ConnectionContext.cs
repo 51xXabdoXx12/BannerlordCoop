@@ -1,4 +1,5 @@
 ﻿using Common.Messaging;
+using Coop.Api.Messaging;
 using Common.Network;
 using Common.Network.Coalescing;
 using Coop.Core.Server.Services.Kingdoms;
@@ -74,7 +75,7 @@ public class ConnectionContext
     public IObjectManager ObjectManager { get; }
     public IHeroInterface HeroInterface { get; }
 
-    // SaveGameHandler pairs start and end by sender, so each transfer needs its own instance.
+    // Each connection creates its own transfer so snapshot state stays isolated per join.
     public Func<IJoinSaveTransfer> CreateJoinSaveTransfer { get; }
 
     public IConnectionMessageQueue ConnectionMessageQueue { get; }
