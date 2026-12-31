@@ -46,15 +46,14 @@ public class CoopBattleMissionSpawnHandler : SandBoxMissionSpawnHandler
 
     // Latched once the sides are sized jointly; both are held at zero until then.
     private bool _sized;
-    private long _appliedAllocationRevision;
 
     // Time spent holding both sides while a reserve is in flight (only accrues on the held path).
     private float _heldSeconds;
     private bool _invalidBattleAbortRequested;
 
-    // Gated on by CoopBattleDeploymentMissionController: a game-thread latch, not the suppliers' network-thread
-    // IsPopulated (which could read true mid-frame before Init has actually sized).
+    // Both suppliers can be populated before joint Init runs. Deployment waits for Init to finish.
     public bool IsSized => _sized;
+    internal long AppliedAllocationRevision { get; private set; }
 
     public CoopBattleMissionSpawnHandler(CoopTroopSupplier defenderSupplier, CoopTroopSupplier attackerSupplier,
         IMessageBroker messageBroker, BattleSideEnum playerSide, bool isSallyOut = false)
@@ -100,11 +99,8 @@ public class CoopBattleMissionSpawnHandler : SandBoxMissionSpawnHandler
             sizing.DefenderPopulated, sizing.AttackerPopulated);
     }
 
-    // Size once both suppliers populate, then latch. If a reserve never lands, size what arrived after
-    // ReserveHoldDeadlineSeconds, or end the mission when there is no valid size or local player origin.
-    // The server finalizes a field battle with an empty side. A mid-battle migration re-feed re-populates an
-    // already-sized supplier and is left to ReinforcementFielder, which can distinguish newly-owned parties with no
-    // adopted live agents without disturbing the initial phase sizing.
+    // After the reserve deadline, end the mission if the size is invalid or the player has
+    // neither a hero to field nor a live battle to spectate.
     public override void OnMissionTick(float dt)
     {
         if (_sized)
@@ -119,7 +115,8 @@ public class CoopBattleMissionSpawnHandler : SandBoxMissionSpawnHandler
         bool shouldContinueHolding = ShouldContinueHolding(sizing);
         if (shouldContinueHolding) return;
 
-        if (!HasValidMissionSizing(sizing) || !HasLocalPlayerOrigin())
+        bool canJoin = HasLocalPlayerOrigin() || CanRejoinAsSpectator(sizing);
+        if (!HasValidMissionSizing(sizing) || !canJoin)
         {
             AbortInvalidBattle(sizing);
             return;
@@ -150,14 +147,24 @@ public class CoopBattleMissionSpawnHandler : SandBoxMissionSpawnHandler
         return targets.DefenderTotal + targets.AttackerTotal > 0;
     }
 
-    // The native deployment controller dereferences InitialPlayerAgent after spawning. Without the local
-    // player's authoritative origin, keep IsSized false and end through the attached mission lifecycle.
+    // Only reached after the handoff deadline. A hero downed while we were away is still counted
+    // as supplied, but the host has no live agent to return. Let leaderless deployment finish.
+    private bool CanRejoinAsSpectator(SideSizing sizing)
+    {
+        return sizing.SizeNow && LocalSupplier.WasPlayerHeroSupplied()
+            && base.Mission.InitialPlayerAgent == null
+            && base.Mission.GetMissionBehavior<CoopBattleController>()?.Deployment.IsActivated == true;
+    }
+
     private void AbortInvalidBattle(SideSizing sizing)
     {
         _invalidBattleAbortRequested = true;
-        var playerPartyId = GetLocalPlayerPartyId();
+        var playerPartyId = LocalSupplier.PlayerPartyId;
         Logger.Error("[BattleSync] Local player origin missing from battle reserves (side={Side}, party={PartyId}, Def populated={DefP}, Atk populated={AtkP}); ending invalid mission",
             _playerSide, playerPartyId, sizing.DefenderPopulated, sizing.AttackerPopulated);
+        var relief = Mission.GetMissionBehavior<SiegeReliefDeployment>();
+        if (relief != null)
+            Mission.GetMissionBehavior<CoopBattleController>()?.SiegeDeployment.ReportRefused(relief);
         _messageBroker.Publish(this, new ShowLocalizedInformation(InvalidPlayerReserveMessage));
 
         base.Mission.EndMission();
@@ -165,25 +172,20 @@ public class CoopBattleMissionSpawnHandler : SandBoxMissionSpawnHandler
 
     private bool HasLocalPlayerOrigin()
     {
-        var supplier = _playerSide == BattleSideEnum.Attacker ? _attackerSupplier : _defenderSupplier;
-        if (!supplier.WasPlayerHeroSupplied()
-            && HasLocalPlayerOrigin(_playerSide, GetLocalPlayerPartyId(), _defenderSupplier, _attackerSupplier)) return true;
+        if (!LocalSupplier.WasPlayerHeroSupplied()
+            && HasLocalPlayerOrigin(_playerSide, LocalSupplier.PlayerPartyId, _defenderSupplier, _attackerSupplier)) return true;
         var mission = base.Mission;
         return mission?.GetMissionBehavior<CoopBattleController>()?.HasRetainedPlayerAgent(mission.InitialPlayerAgent) == true;
     }
 
     internal bool HasSuppliedPlayerOrigin(BattleAgentSpawnData data)
     {
-        if (data == null || data.Side != _playerSide || data.MapEventPartyId != GetLocalPlayerPartyId()) return false;
-        var supplier = _playerSide == BattleSideEnum.Attacker ? _attackerSupplier : _defenderSupplier;
-        return supplier.IsTroopAlreadySupplied(data.MapEventPartyId, data.CharacterId, data.TroopSeed);
+        if (data == null || data.Side != _playerSide || data.MapEventPartyId != LocalSupplier.PlayerPartyId) return false;
+        return LocalSupplier.IsTroopAlreadySupplied(data.MapEventPartyId, data.CharacterId, data.TroopSeed);
     }
 
-    private string GetLocalPlayerPartyId()
-    {
-        var playerSupplier = _playerSide == BattleSideEnum.Attacker ? _attackerSupplier : _defenderSupplier;
-        return playerSupplier.PlayerPartyId;
-    }
+    private CoopTroopSupplier LocalSupplier =>
+        _playerSide == BattleSideEnum.Attacker ? _attackerSupplier : _defenderSupplier;
 
     internal static bool HasLocalPlayerOrigin(BattleSideEnum playerSide, string playerPartyId,
         CoopTroopSupplier defenderSupplier, CoopTroopSupplier attackerSupplier)
@@ -257,6 +259,10 @@ public class CoopBattleMissionSpawnHandler : SandBoxMissionSpawnHandler
     // InitWithSinglePhase appends, and the sally-out controller may also have initialized phases before reserves land.
     internal void RunJointInit(BattleSizing captured)
     {
+        var contexts = _missionAgentSpawnLogic._battleSideSpawnContexts;
+        _defenderSupplier.NativeReservations = new NativeTroopReservations(contexts[(int)BattleSideEnum.Defender]);
+        _attackerSupplier.NativeReservations = new NativeTroopReservations(contexts[(int)BattleSideEnum.Attacker]);
+
         var sizing = captured.Sizing;
         var defender = captured.DefenderSnapshot;
         var attacker = captured.AttackerSnapshot;
@@ -285,7 +291,7 @@ public class CoopBattleMissionSpawnHandler : SandBoxMissionSpawnHandler
         // restore it — else SetupTeams's first side spawns both at once and the per-side freeze misses one.
         _missionAgentSpawnLogic.SetSpawnTroops(BattleSideEnum.Defender, spawnTroops: false);
         _missionAgentSpawnLogic.SetSpawnTroops(BattleSideEnum.Attacker, spawnTroops: false);
-        _appliedAllocationRevision = captured.Revision;
+        AppliedAllocationRevision = captured.Revision;
 
         // An ally can reclaim its party during Init, before deployment tries to reserve the initial quota.
         ReconcileRefreshedAllocation();
@@ -310,10 +316,10 @@ public class CoopBattleMissionSpawnHandler : SandBoxMissionSpawnHandler
 
     // A refresh arrives one side at a time, and Revision stays 0 until both suppliers hold the same one, so a
     // half-arrived refresh is skipped. Each side keeps its initial quota only until its first spawn.
-    private void ReconcileRefreshedAllocation()
+    internal void ReconcileRefreshedAllocation()
     {
         var captured = ReadSizing();
-        if (captured.Revision <= _appliedAllocationRevision || !captured.Sizing.HasValidBattleSize)
+        if (captured.Revision <= AppliedAllocationRevision || !captured.Sizing.HasValidBattleSize)
             return;
 
         var defenderSnapshot = captured.DefenderSnapshot;
@@ -340,7 +346,7 @@ public class CoopBattleMissionSpawnHandler : SandBoxMissionSpawnHandler
         ReconcileSideQuota(BattleSideEnum.Defender, defenderSnapshot, defenderLifetimeTarget, defenderInitial, initialPending);
         ReconcileSideQuota(BattleSideEnum.Attacker, attackerSnapshot, attackerLifetimeTarget, attackerInitial, initialPending);
 
-        _appliedAllocationRevision = captured.Revision;
+        AppliedAllocationRevision = captured.Revision;
         Logger.Information("[BattleSync] Reconciled refreshed native quotas: Defender={Def}, Attacker={Atk}",
             _missionAgentSpawnLogic.DefenderActivePhase.TotalSpawnNumber,
             _missionAgentSpawnLogic.AttackerActivePhase.TotalSpawnNumber);
@@ -381,14 +387,35 @@ public class CoopBattleMissionSpawnHandler : SandBoxMissionSpawnHandler
         return initialTarget + remaining;
     }
 
+    // CheckDeployment skips plan creation when the returning side has no initial wave.
+    internal void PrepareReturningReserve(BattleSideEnum side)
+    {
+        var team = BattleTeams.Resolve(side);
+        if (_missionAgentSpawnLogic.DeploymentPlan is not DefaultMissionDeploymentPlan plan || plan.IsReinforcementPlanMade(team))
+            return;
+
+        // Make the missing initial plan without notifying deployment views that have already been removed.
+        // The out overload reads the real plan even when CoopEmptyTeamDeploymentPatch overrides the spawn check.
+        if (!plan.IsPlanMade(team, out _))
+            plan.MakeDeploymentPlanAux(team);
+
+        _missionAgentSpawnLogic.MakeTeamPlans(team, Array.Empty<MissionFormationSpawnData>());
+    }
+
+    internal void ReconcileReturningReserve(BattleSideEnum side)
+    {
+        var supplier = side == BattleSideEnum.Attacker ? _attackerSupplier : _defenderSupplier;
+        // Claimed origins now belong to recovery. Leave only unclaimed troops for native waves.
+        _missionAgentSpawnLogic.GetActivePhaseForSide(side).RemainingSpawnNumber = supplier.NumTroopsNotSupplied;
+    }
+
     internal static void ReconcilePhaseLifetimeQuota(MissionSpawnPhase phase, int refreshedOwnedTarget,
         int supplied, int reserved)
     {
         if (phase == null) return;
 
-        int nativeSpawned = Math.Max(0, phase.TotalSpawnNumber - phase.RemainingSpawnNumber);
-        int consumedSupply = Math.Max(0, supplied - reserved);
-        int committed = Math.Max(nativeSpawned, consumedSupply);
+        // The native total includes troops from parties that have since left this owner's reserve.
+        int committed = Math.Max(0, supplied - reserved);
         int remaining = Math.Max(0, refreshedOwnedTarget - committed);
         phase.RemainingSpawnNumber = remaining;
         phase.TotalSpawnNumber = committed + remaining;

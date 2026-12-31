@@ -514,6 +514,11 @@ public abstract class NavalBattleTestEnvironment : MissionTestEnvironment, IDisp
 
         public int Generation { get; private set; }
 
+        public void BeginInstance(string instanceId) => members.Clear();
+
+        public (Guid? Current, Guid Previous) GetPeerCredentials(string controllerId, string instanceId) =>
+            (members.Contains(controllerId) ? Guid.Empty : null, Guid.Empty);
+
         public void Enter(string controllerId) => members.Add(controllerId);
 
         /// <summary>Takes a member out of this client's view without a departure, as before the server told a joiner of it.</summary>
@@ -529,7 +534,11 @@ public abstract class NavalBattleTestEnvironment : MissionTestEnvironment, IDisp
 
         public void RemovePeer(LiteNetLib.NetPeer peer) { }
 
-        public void MarkUpdateStreamIncomplete(string controllerId) => incompleteStreams.Add(controllerId);
+        public void MarkUpdateStreamIncomplete(string controllerId, int? expectedGeneration = null)
+        {
+            if (!expectedGeneration.HasValue || expectedGeneration.Value == Generation)
+                incompleteStreams.Add(controllerId);
+        }
 
         public bool HasIncompleteUpdateStreams => incompleteStreams.Count > 0;
 
@@ -579,14 +588,13 @@ public abstract class NavalBattleTestEnvironment : MissionTestEnvironment, IDisp
             Network = instance.Resolve<MockBattleNetwork>();
             Broker = instance.Resolve<IMessageBroker>();
             var reinforcements = new Mock<IReinforcementFielder>();
-            reinforcements.Setup(fielder => fielder.TakeMigrationReserve(It.IsAny<BattleSideEnum>())).Returns(() =>
-            {
-                var recovered = RecoveredReserve.ToList();
-                RecoveredReserve.Clear();
-                return recovered;
-            });
-            reinforcements.Setup(fielder => fielder.HasMigrationReserve(It.IsAny<BattleSideEnum>()))
-                .Returns(() => RecoveredReserve.Count > 0);
+            // The recovered pirate crews belong to the defenders.
+            reinforcements.Setup(fielder => fielder.GetRecoveryReserve(BattleSideEnum.Defender))
+                .Returns(() => RecoveredReserve.ToList());
+            reinforcements.Setup(fielder => fielder.RecoveryReserveCount(BattleSideEnum.Defender))
+                .Returns(() => RecoveredReserve.Count);
+            reinforcements.Setup(fielder => fielder.CompleteRecovery(It.IsAny<CoopAgentOrigin>()))
+                .Callback((CoopAgentOrigin origin) => RecoveredReserve.Remove(origin));
             Services = instance.Resolve<INavalBattleServicesFactory>().Create(
                 controller.Context with { ReinforcementFielder = reinforcements.Object, MissionContext = members }, engine,
                 engine, AsyncAgentTick);

@@ -208,6 +208,16 @@ public abstract class MapEventTestBase : IDisposable
     protected static GauntletMapEventVisual MockMapEventVisual()
         => ObjectHelper.SkipConstructor<GauntletMapEventVisual>();
 
+    protected void ClearMessages()
+    {
+        Server.NetworkSentMessages.Clear();
+        foreach (var client in Clients)
+        {
+            client.NetworkSentMessages.Clear();
+            client.InternalMessages.Clear();
+        }
+    }
+
     // Stub camp joins and side initialization so fixtures can create sieges without town positions or a siege model.
     protected static IReadOnlyList<MethodBase> SiegeCreationDisabledMethods => new[]
     {
@@ -215,6 +225,13 @@ public abstract class MapEventTestBase : IDisposable
         AccessTools.Method(typeof(BesiegerCamp), nameof(BesiegerCamp.InitializeSiegeEventSide)),
         AccessTools.Method(typeof(Settlement), nameof(Settlement.InitializeSiegeEventSide)),
     };
+
+    // Assault fixtures supply both leaders and have no world data for fortification bonuses.
+    protected IEnumerable<MethodBase> SiegeAssaultDisabledMethods => MapEventDisabledMethods
+        .Concat(SiegeCreationDisabledMethods)
+        .Append(AccessTools.Method(typeof(DefaultCombatSimulationModel), nameof(DefaultCombatSimulationModel.GetSettlementAdvantage)))
+        .Append(AccessTools.Method(typeof(SiegeAssaultEventComponent), nameof(SiegeAssaultEventComponent.AddMapEventParties)))
+        .Append(AccessTools.Method(typeof(SiegeAssaultEventComponent), nameof(SiegeAssaultEventComponent.AddInsideSettlementParties)));
 
     /// <summary>
     /// Creates a registered siege graph. Callers must disable <see cref="SiegeCreationDisabledMethods"/>.
@@ -231,6 +248,26 @@ public abstract class MapEventTestBase : IDisposable
         siegeEvent.BesiegerCamp._faction = besieger.MapFaction;
     }
 
+    /// <summary>Starts a relief party's attack on the sole besieger, with no garrison joining the battle.</summary>
+    protected MapEventContext CreateOutsideBattle()
+    {
+        var attackerId = CreateServerParty();
+        var defenderId = CreateServerParty();
+        string? battleId = null;
+        Server.Call(() =>
+        {
+            var attacker = Server.GetRegisteredObject<MobileParty>(attackerId);
+            var defender = Server.GetRegisteredObject<MobileParty>(defenderId);
+            CreateReplicableSiegeEvent(GameObjectCreator.CreateInitializedObject<Settlement>(), defender);
+            var component = SiegeOutsideEventComponent.CreateSiegeOutsideMapEvent(attacker.Party, defender.Party);
+            Assert.True(Server.ObjectManager.TryGetId(component.MapEvent, out battleId));
+        }, MapEventDisabledMethods.Concat(SiegeCreationDisabledMethods)
+            .Append(AccessTools.Method(typeof(SiegeOutsideEventComponent), nameof(SiegeOutsideEventComponent.AddMapEventParties)))
+            .ToList());
+
+        return new MapEventContext(battleId!, attackerId, defenderId);
+    }
+
     /// <summary>Creates a replicated wall assault on a castle, with its owner and the besieger leading the two sides.</summary>
     protected (string CastleId, string OwnerPartyId, string BesiegerId) CreateCastleAssault()
     {
@@ -240,11 +277,6 @@ public abstract class MapEventTestBase : IDisposable
         var besiegerId = TestEnvironment.CreateRegisteredObject<MobileParty>();
         TestEnvironment.AssertField<Town, bool>(nameof(Town._isCastle), true, townId);
 
-        // The fixture supplies the two side leaders and has no world data for fortification bonuses.
-        var disabled = MapEventDisabledMethods.Concat(SiegeCreationDisabledMethods)
-            .Append(AccessTools.Method(typeof(DefaultCombatSimulationModel), nameof(DefaultCombatSimulationModel.GetSettlementAdvantage)))
-            .Append(AccessTools.Method(typeof(SiegeAssaultEventComponent), nameof(SiegeAssaultEventComponent.AddMapEventParties)))
-            .Append(AccessTools.Method(typeof(SiegeAssaultEventComponent), nameof(SiegeAssaultEventComponent.AddInsideSettlementParties)));
         Server.Call(() =>
         {
             var castle = Server.GetRegisteredObject<Settlement>(castleId);
@@ -256,7 +288,7 @@ public abstract class MapEventTestBase : IDisposable
             TestEnvironment.AssertReferenceField<Town, Clan>(nameof(Town._ownerClan), townId, ownerClanId);
             VillageHostileFactionStanceHelper.ApplyWarStance(owner.MapFaction, besieger.MapFaction);
             SiegeAssaultEventComponent.CreateSiegeAssaultMapEvent(besieger.Party, castle.Party);
-        }, disabled);
+        }, SiegeAssaultDisabledMethods);
 
         return (castleId, ownerPartyId, besiegerId);
     }
@@ -1201,6 +1233,22 @@ public abstract class MapEventTestBase : IDisposable
     // ------------------------------------------------------------------
     // PlayerEncounter
     // ------------------------------------------------------------------
+
+    /// <summary>Makes the first client play the first party and the other client the second, each in an encounter with the battle.</summary>
+    protected void SetClientEncounters(string mapEventId, string firstPartyId, string secondPartyId)
+    {
+        foreach (var client in Clients)
+        {
+            client.Call(() =>
+            {
+                var partyId = client == Clients.First() ? firstPartyId : secondPartyId;
+                Campaign.Current.MainParty = client.GetRegisteredObject<MobileParty>(partyId);
+                Game.Current.PlayerTroop = MobileParty.MainParty.LeaderHero.CharacterObject;
+            });
+            EnableHeadlessEncounterFinish(client);
+            SetMockPlayerEncounter(client, mapEventId: mapEventId);
+        }
+    }
 
     /// <summary>
     /// Installs a mocked <see cref="PlayerEncounter"/> as <c>PlayerEncounter.Current</c> on the given

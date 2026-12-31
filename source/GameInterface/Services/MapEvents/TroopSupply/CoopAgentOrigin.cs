@@ -23,8 +23,7 @@ public class CoopAgentOrigin : IAgentOriginBase
     private readonly CharacterObject _troop;
     private readonly PartyBase _party;
     private readonly UniqueTroopDescriptor _descriptor;
-    // The CoopTroopSupplier this origin was supplied from, or null for origins built outside a supplier
-    // (puppets — PuppetSpawner / ReinforcementFielder): those are counted on their owner's client, never here.
+    // Puppet origins have no local supplier. Their owner's client counts them.
     private readonly CoopTroopSupplier _supplier;
     // Crew of an AI hull: IsUnderPlayersCommand and IsInSameArmyAsPlayer read false, so Mission.GetAgentTeam keeps it off PlayerTeam.
     private bool forceIndependentTeam;
@@ -33,6 +32,7 @@ public class CoopAgentOrigin : IAgentOriginBase
     private Banner _banner;
     private bool healthFinalized;
 
+    internal bool DeployOutside { get; set; }
     public float? InitialHealth { get; }
     private readonly bool _hasThrownWeapon, _hasSpear, _hasShield, _hasHeavyArmor;
 
@@ -137,6 +137,8 @@ public class CoopAgentOrigin : IAgentOriginBase
         }
     }
 
+    internal void CompleteRecovery() => _supplier?.CompleteRecovery(this);
+
     // [BR-073] Removal reports feed the supplier's NumRemovedTroops — the engine's ONLY casualty input for
     // reinforcements (NumberOfActiveTroops = _numSpawnedTroops - supplier.NumRemovedTroops, and
     // ComputeWaveBatch requests a wave only once enough of the initial allotment is removed). Without this
@@ -184,8 +186,7 @@ public class CoopAgentOrigin : IAgentOriginBase
     // (the native PartyGroupAgentOrigin → supplier chain is substituted away), so this is where they are
     // reported. Fires exactly once per blow across the mesh — a blow is applied only on the victim owner's
     // client (BattleBlowInterceptPatch routes the rest), and that client's BattleAgentLogic.OnAgentHit calls
-    // the ATTACKER's origin, ours for troops and puppets alike. Character identity survives any server roster
-    // re-flatten, so the server can resolve the current descriptor before accounting the hit.
+    // the ATTACKER's origin, ours for troops and puppets alike.
     void IAgentOriginBase.OnScoreHit(BasicCharacterObject victim, BasicCharacterObject formationCaptain, int damage, bool isFatal, bool isTeamKill, WeaponComponentData attackerWeapon)
     {
         if (isTeamKill || damage <= 0) return;
@@ -195,7 +196,7 @@ public class CoopAgentOrigin : IAgentOriginBase
         if (mapEventParty == null) return;
 
         MessageBroker.Instance.Publish(this, new OnTroopScoreHitAttempted(
-            mapEventParty, _troop, attackedTroop, damage, isFatal, isSimulatedHit: false, attackerWeapon, formationCaptain as CharacterObject));
+            mapEventParty, _troop, attackedTroop, damage, isFatal, isSimulatedHit: false, attackerWeapon, formationCaptain as CharacterObject, UniqueSeed));
     }
 
     // The map event party this troop fights under, resolved lazily: the origin outlives battle setup, and
